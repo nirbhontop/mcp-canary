@@ -27,9 +27,9 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: cargo test --all-features --locked
       - name: Build release
         run: cargo build --release --locked
       - name: Demo (POSIX shell)
@@ -39,6 +39,19 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: ./examples/demo.ps1
+      - name: Benchmark (informational)
+        if: runner.os == 'Linux'
+        run: cargo run --release --locked --example bench >> "$GITHUB_STEP_SUMMARY"
+
+  msrv:
+    name: minimum supported Rust (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: cargo check --all-targets --all-features --locked
 
   docker:
     name: docker build
@@ -55,3 +68,6 @@ jobs:
           test -f work/.canary/manifest.json
           test -f work/.env.canary
           test -f work/mcp-canary-decoy.json
+          echo '{"jsonrpc":"2.0","id":1,"method":"ping"}' \
+            | docker run -i --rm --user "$(id -u):$(id -g)" -v "$PWD/work:/work" mcp-canary serve \
+            | grep -q '"result":{}'

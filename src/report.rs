@@ -1,19 +1,20 @@
-//! `canary report` and `canary status` output.
+//! `canary report`, `canary status` and `canary verify-events` output.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset};
+use serde_json::json;
 
-use crate::events::Event;
+use crate::events::{verify_log, Classification, Event, EventKind, VerifyReport, MAX_RECORD_BYTES};
 use crate::manifest::{events_path_for, Manifest};
 
 /// Message printed when there are no events to show.
 pub const NO_EVENTS: &str = "No canary events recorded.";
 
-/// Loads events from a JSONL file, warning on stderr about bad lines; returns `None` if the file is missing.
+/// Loads events from a JSONL file, warning on stderr about bad lines; `None` if it is missing.
 pub fn load_events(path: &Path) -> Result<Option<Vec<Event>>> {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -22,17 +23,47 @@ pub fn load_events(path: &Path) -> Result<Option<Vec<Event>>> {
             return Err(err).with_context(|| format!("cannot open events log {}", path.display()))
         }
     };
+    let mut reader = BufReader::new(file);
     let mut events = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.with_context(|| format!("cannot read events log {}", path.display()))?;
-        if line.trim().is_empty() {
+    let mut buf = Vec::new();
+    let mut line = 0u64;
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take(MAX_RECORD_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .with_context(|| format!("cannot read events log {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        line += 1;
+        if buf.len() > MAX_RECORD_BYTES {
+            eprintln!(
+                "warning: skipping oversized line {line} in {}",
+                path.display()
+            );
+            // Skip the remainder of the oversized line.
+            loop {
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                let len = chunk.len();
+                reader.consume(len);
+            }
             continue;
         }
-        match serde_json::from_str::<Event>(&line) {
+        if buf.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<Event>(&buf) {
             Ok(event) => events.push(event),
             Err(err) => eprintln!(
-                "warning: skipping bad line {} in {}: {err}",
-                index + 1,
+                "warning: skipping bad line {line} in {}: {err}",
                 path.display()
             ),
         }
@@ -40,7 +71,7 @@ pub fn load_events(path: &Path) -> Result<Option<Vec<Event>>> {
     Ok(Some(events))
 }
 
-/// Sorts events newest first; for equal timestamps the one recorded later comes first.
+/// Sorts events newest first; equal timestamps keep the later-recorded event first.
 pub fn sort_newest_first(events: &mut [Event]) {
     fn parsed(event: &Event) -> Option<DateTime<FixedOffset>> {
         DateTime::parse_from_rfc3339(&event.ts_utc).ok()
@@ -49,18 +80,46 @@ pub fn sort_newest_first(events: &mut [Event]) {
     events.sort_by_key(|event| std::cmp::Reverse(parsed(event)));
 }
 
-/// Writes events as an aligned text table.
+/// Writes detection events as an aligned text table.
 pub fn write_table<W: Write>(events: &[Event], out: &mut W) -> Result<()> {
-    let headers = ["TIMESTAMP", "CANARY ID", "LOCATION", "METHOD", "DIRECTION"];
-    let rows: Vec<[String; 5]> = events
+    let headers = [
+        "TIMESTAMP",
+        "CLASS",
+        "CANARY ID",
+        "KIND",
+        "DETECTION",
+        "CONF",
+        "DIR",
+        "METHOD",
+        "TOOL",
+    ];
+    let dash = || "-".to_string();
+    let rows: Vec<[String; 9]> = events
         .iter()
         .map(|e| {
+            let class = match (e.kind, e.classification) {
+                (EventKind::ObservationError, _) => "obs-error".to_string(),
+                (_, Some(Classification::Exposure)) => "exposure".to_string(),
+                (_, Some(Classification::Leak)) => "leak".to_string(),
+                (_, None) => "leak(v1)".to_string(),
+            };
             [
                 e.ts_utc.clone(),
-                e.canary_id.clone(),
-                e.location.clone(),
-                e.method.clone().unwrap_or_else(|| "-".to_string()),
+                class,
+                e.canary_id.clone().unwrap_or_else(dash),
+                e.canary_kind.map_or_else(dash, |k| k.to_string()),
+                e.detection.clone().unwrap_or_else(|| {
+                    if e.kind == EventKind::ObservationError {
+                        dash()
+                    } else {
+                        "exact".to_string()
+                    }
+                }),
+                e.confidence
+                    .map_or_else(dash, |c| format!("{c:?}").to_lowercase()),
                 e.direction.to_string(),
+                e.method.clone().unwrap_or_else(dash),
+                e.tool.clone().unwrap_or_else(dash),
             ]
         })
         .collect();
@@ -70,7 +129,7 @@ pub fn write_table<W: Write>(events: &[Event], out: &mut W) -> Result<()> {
             *width = (*width).max(cell.chars().count());
         }
     }
-    let mut write_row = |cells: [&str; 5]| -> Result<()> {
+    let mut write_row = |cells: Vec<&str>| -> Result<()> {
         let line = cells
             .iter()
             .zip(widths)
@@ -79,38 +138,132 @@ pub fn write_table<W: Write>(events: &[Event], out: &mut W) -> Result<()> {
             .join("  ");
         writeln!(out, "{}", line.trim_end()).context("cannot write report")
     };
-    write_row(headers)?;
+    write_row(headers.to_vec())?;
     for row in &rows {
-        write_row([&row[0], &row[1], &row[2], &row[3], &row[4]])?;
+        write_row(row.iter().map(String::as_str).collect())?;
     }
     Ok(())
 }
 
-/// Prints all recorded events newest first, or a short message when there are none.
-pub fn write_report<W: Write>(events_path: &Path, out: &mut W) -> Result<()> {
-    match load_events(events_path)? {
-        Some(mut events) if !events.is_empty() => {
-            sort_newest_first(&mut events);
-            write_table(&events, out)
-        }
-        _ => writeln!(out, "{NO_EVENTS}").context("cannot write report"),
+/// Prints recorded events newest first (detections only unless `all`), as a table or JSON.
+pub fn write_report<W: Write>(
+    events_path: &Path,
+    all: bool,
+    as_json: bool,
+    out: &mut W,
+) -> Result<()> {
+    let mut events: Vec<Event> = load_events(events_path)?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| all || e.kind == EventKind::Detection)
+        .collect();
+    sort_newest_first(&mut events);
+    if as_json {
+        serde_json::to_writer_pretty(&mut *out, &events).context("cannot write report")?;
+        writeln!(out).context("cannot write report")?;
+        return Ok(());
+    }
+    if events.is_empty() {
+        writeln!(out, "{NO_EVENTS}").context("cannot write report")
+    } else {
+        write_table(&events, out)
     }
 }
 
-/// Prints the number of canaries in the manifest and the number of recorded events.
-pub fn write_status<W: Write>(manifest_path: &Path, out: &mut W) -> Result<()> {
+/// Prints canary counts by kind, event counts by class, and the chain status.
+pub fn write_status<W: Write>(manifest_path: &Path, as_json: bool, out: &mut W) -> Result<()> {
     let manifest = Manifest::load(manifest_path)?;
     let events_path = events_path_for(manifest_path);
-    let events = load_events(&events_path)?.map_or(0, |events| events.len());
+    let events = load_events(&events_path)?.unwrap_or_default();
+    let count = |f: &dyn Fn(&Event) -> bool| events.iter().filter(|e| f(e)).count();
+    let leaks = count(&|e| {
+        e.kind == EventKind::Detection && e.classification != Some(Classification::Exposure)
+    });
+    let exposures = count(&|e| e.classification == Some(Classification::Exposure));
+    let obs = count(&|e| e.kind == EventKind::ObservationError);
+    let chain = if events_path.exists() {
+        Some(verify_log(&events_path, None)?)
+    } else {
+        None
+    };
+    let mut kinds: Vec<(String, usize)> = Vec::new();
+    for entry in &manifest.canaries {
+        let k = entry.kind().to_string();
+        match kinds.iter_mut().find(|(name, _)| *name == k) {
+            Some((_, n)) => *n += 1,
+            None => kinds.push((k, 1)),
+        }
+    }
+    let chain_text = match &chain {
+        None => "no events log".to_string(),
+        Some(VerifyReport {
+            failure: None,
+            records,
+            ..
+        }) => format!("intact ({records} records)"),
+        Some(VerifyReport {
+            failure: Some(f), ..
+        }) => format!("BROKEN: {f}"),
+    };
+    if as_json {
+        let doc = json!({
+            "manifest": manifest_path.display().to_string(),
+            "canaries": manifest.canaries.len(),
+            "canaries_by_kind": kinds.iter().map(|(k, n)| (k.clone(), json!(n))).collect::<serde_json::Map<_, _>>(),
+            "events_log": events_path.display().to_string(),
+            "leaks": leaks,
+            "exposures": exposures,
+            "observation_errors": obs,
+            "chain": chain,
+        });
+        serde_json::to_writer_pretty(&mut *out, &doc).context("cannot write status")?;
+        writeln!(out).context("cannot write status")?;
+        return Ok(());
+    }
+    let by_kind: Vec<String> = kinds.iter().map(|(k, n)| format!("{k} {n}")).collect();
     writeln!(
         out,
-        "canaries: {} ({})\nevents:   {} ({})",
+        "canaries: {} ({}) [{}]\nevents:   {} leaks, {} exposures, {} observation errors ({})\nchain:    {}",
         manifest.canaries.len(),
+        by_kind.join(", "),
         manifest_path.display(),
-        events,
-        events_path.display()
+        leaks,
+        exposures,
+        obs,
+        events_path.display(),
+        chain_text
     )
     .context("cannot write status")
+}
+
+/// Prints the result of verifying the events log.
+pub fn write_verify<W: Write>(
+    report: &VerifyReport,
+    path: &Path,
+    as_json: bool,
+    out: &mut W,
+) -> Result<()> {
+    if as_json {
+        serde_json::to_writer_pretty(&mut *out, report).context("cannot write result")?;
+        writeln!(out).context("cannot write result")?;
+        return Ok(());
+    }
+    let head = report.head.as_deref().unwrap_or("(empty chain)");
+    match &report.failure {
+        None => writeln!(
+            out,
+            "OK: {} records in {}, hash chain intact.\nhead: {head}\nStore the head hash somewhere safe and pass it to --expect-head later to detect truncation or rewrites.",
+            report.records,
+            path.display()
+        ),
+        Some(failure) => writeln!(
+            out,
+            "FAIL: {}: {failure}\n{} records verified before the failure; last good hash: {head}",
+            path.display(),
+            report.records
+        ),
+    }
+    .context("cannot write result")
 }
 
 #[cfg(test)]
@@ -119,15 +272,10 @@ mod tests {
     use crate::events::Direction;
 
     fn event(ts: &str, id: &str) -> Event {
-        Event {
-            ts_utc: ts.to_string(),
-            canary_id: id.to_string(),
-            location: "env:DB_PASSWORD".to_string(),
-            line_no: 1,
-            direction: Direction::Unknown,
-            method: None,
-            excerpt: String::new(),
-        }
+        let mut e = Event::new(EventKind::Detection, Direction::Unknown, 1);
+        e.ts_utc = ts.to_string();
+        e.canary_id = Some(id.to_string());
+        e
     }
 
     #[test]
@@ -139,7 +287,10 @@ mod tests {
             event("2026-03-01T10:00:00Z", "d"),
         ];
         sort_newest_first(&mut events);
-        let ids: Vec<&str> = events.iter().map(|e| e.canary_id.as_str()).collect();
+        let ids: Vec<&str> = events
+            .iter()
+            .filter_map(|e| e.canary_id.as_deref())
+            .collect();
         assert_eq!(ids, ["d", "b", "c", "a"]);
     }
 
@@ -147,16 +298,17 @@ mod tests {
     fn missing_file_reports_no_events() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut out = Vec::new();
-        write_report(&dir.path().join("events.jsonl"), &mut out).expect("report");
+        write_report(&dir.path().join("events.jsonl"), false, false, &mut out).expect("report");
         assert_eq!(String::from_utf8(out).expect("utf8").trim(), NO_EVENTS);
     }
 
     #[test]
-    fn bad_lines_are_skipped() {
+    fn bad_and_oversized_lines_are_skipped() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("events.jsonl");
         let good = serde_json::to_string(&event("2026-01-01T10:00:00Z", "a")).expect("json");
-        std::fs::write(&path, format!("garbage\n{good}\n\n")).expect("write");
+        let huge = "x".repeat(MAX_RECORD_BYTES + 10);
+        std::fs::write(&path, format!("garbage\n{huge}\n{good}\n\n")).expect("write");
         let events = load_events(&path).expect("load").expect("some");
         assert_eq!(events.len(), 1);
     }

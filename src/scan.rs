@@ -1,197 +1,265 @@
-//! Exact-match canary detection, excerpt masking and the scan loop.
+//! Turning observed messages into evidence: the [`Analyzer`] shared by `canary scan` and
+//! `canary monitor`, and the bounded `scan` loop.
 
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::io::{Read, Write};
 
 use anyhow::{Context, Result};
-use serde_json::Value;
 
-use crate::canary::{VALUE_HEX_LEN, VALUE_PREFIX};
-use crate::events::{append_jsonl, now_utc, Direction, Event};
+use crate::detect::stream::{Item, LineAssembler};
+use crate::detect::{Detector, Inspection, Note};
+use crate::events::{Classification, Confidence, Direction, Event, EventKind, EventLog};
+use crate::jsonrpc::RequestTracker;
 use crate::manifest::CanaryEntry;
 
-/// Maximum length of an event excerpt, in characters.
-pub const MAX_EXCERPT_CHARS: usize = 80;
-/// Text that replaces every canary value in excerpts.
-pub const MASKED_VALUE: &str = "CANARY-****";
-const ELLIPSIS: &str = "...";
+pub use crate::detect::{mask_canaries, mask_excerpt, MASKED_VALUE, MAX_EXCERPT_CHARS};
 
-/// A canary found in one line of input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Match {
-    /// ID of the canary.
-    pub canary_id: String,
-    /// Where the canary was planted.
-    pub location: String,
-    /// The canary value that was found.
-    pub value: String,
-    /// Byte offset of the first occurrence in the line.
-    pub offset: usize,
-}
+/// Size of the read buffer used for scanning and monitoring.
+pub const CHUNK_BYTES: usize = 64 * 1024;
 
-/// Totals for a finished scan.
+/// Totals for a scan or monitoring session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScanSummary {
-    /// Number of input lines read.
+    /// Messages (non-empty lines) examined.
     pub lines: u64,
-    /// Number of events recorded.
-    pub events: u64,
+    /// Detection events recorded.
+    pub detections: u64,
+    /// Detections classified as leaks.
+    pub leaks: u64,
+    /// Detections classified as exposures (recorded only with `record_exposures`).
+    pub exposures: u64,
+    /// Observation-error events recorded.
+    pub observation_errors: u64,
 }
 
 impl ScanSummary {
-    /// Returns the one-line summary that `canary scan` prints on stderr.
-    pub fn message(&self, events_path: &Path) -> String {
+    /// Returns the one-line summary printed on stderr (never contains canary values).
+    pub fn message(&self, events_path: &std::path::Path) -> String {
         format!(
-            "scanned {} lines; canary events: {} (log: {})",
+            "scanned {} messages; leaks: {}, exposures: {}, observation errors: {} (log: {})",
             self.lines,
-            self.events,
+            self.leaks,
+            self.exposures,
+            self.observation_errors,
             events_path.display()
         )
     }
-}
 
-/// Opens the scan input: the given log file, or stdin when no file is given.
-pub fn open_input(log: Option<&Path>) -> Result<Box<dyn BufRead>> {
-    match log {
-        Some(path) => {
-            let file =
-                File::open(path).with_context(|| format!("cannot open log {}", path.display()))?;
-            Ok(Box::new(BufReader::new(file)))
-        }
-        None => Ok(Box::new(io::stdin().lock())),
+    /// Adds another summary's counts to this one.
+    pub fn add(&mut self, other: &ScanSummary) {
+        self.lines += other.lines;
+        self.detections += other.detections;
+        self.leaks += other.leaks;
+        self.exposures += other.exposures;
+        self.observation_errors += other.observation_errors;
     }
 }
 
-/// Returns one match per canary whose value appears in `line` (exact, case-sensitive).
-pub fn find_matches(line: &str, entries: &[CanaryEntry]) -> Vec<Match> {
-    entries
-        .iter()
-        .filter_map(|entry| {
-            line.find(&entry.value).map(|offset| Match {
-                canary_id: entry.id.clone(),
-                location: entry.location.clone(),
-                value: entry.value.clone(),
-                offset,
-            })
-        })
-        .collect()
+/// Inspects messages, attributes findings, and appends evidence to the chained log.
+#[derive(Debug)]
+pub struct Analyzer {
+    entries: Vec<CanaryEntry>,
+    detector: Detector,
+    tracker: RequestTracker,
+    log: EventLog,
+    source: String,
+    record_exposures: bool,
 }
 
-/// Replaces every `CANARY-` + 32 uppercase hex token in `text` with `CANARY-****`.
-pub fn mask_canaries(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(VALUE_PREFIX) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + VALUE_PREFIX.len()..];
-        let is_value = after.len() >= VALUE_HEX_LEN
-            && after.as_bytes()[..VALUE_HEX_LEN]
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b));
-        if is_value {
-            out.push_str(MASKED_VALUE);
-            rest = &after[VALUE_HEX_LEN..];
-        } else {
-            out.push_str(VALUE_PREFIX);
-            rest = after;
+impl Analyzer {
+    /// Creates an analyzer that records into `log`, labelling events with `source`.
+    pub fn new(
+        entries: Vec<CanaryEntry>,
+        detector: Detector,
+        log: EventLog,
+        source: impl Into<String>,
+        record_exposures: bool,
+    ) -> Self {
+        Self {
+            entries,
+            detector,
+            tracker: RequestTracker::new(4096),
+            log,
+            source: source.into(),
+            record_exposures,
         }
     }
-    out.push_str(rest);
-    out
-}
 
-/// Builds an excerpt of at most 80 characters centred on `value`, with every canary value masked.
-pub fn mask_excerpt(line: &str, value: &str) -> String {
-    let found = if value.is_empty() {
-        None
-    } else {
-        line.find(value)
-    };
-    match found {
-        Some(pos) => {
-            let before = mask_canaries(&line[..pos]);
-            let after = mask_canaries(&line[pos + value.len()..]);
-            let focus = before.chars().count();
-            let masked = format!("{before}{MASKED_VALUE}{after}");
-            window(&masked, focus, MASKED_VALUE.len())
+    /// Returns the canary values being searched for.
+    pub fn needles(&self) -> &[String] {
+        self.detector.values()
+    }
+
+    /// Returns the evidence log.
+    pub fn log(&self) -> &EventLog {
+        &self.log
+    }
+
+    /// Inspects one assembled item, records the resulting events, and returns them.
+    pub fn process(
+        &mut self,
+        direction: Direction,
+        line_no: u64,
+        item: &Item,
+    ) -> Result<(Vec<Event>, ScanSummary)> {
+        let mut summary = ScanSummary::default();
+        let mut events = match item {
+            Item::Line(bytes) => {
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    return Ok((Vec::new(), summary));
+                }
+                summary.lines = 1;
+                let mut inspection = self.detector.inspect_bytes(bytes);
+                self.tracker.observe(direction, &mut inspection.info);
+                self.events_for(direction, line_no, &inspection)
+            }
+            Item::Oversized { len, hits } => {
+                summary.lines = 1;
+                self.oversized_events(direction, line_no, *len, hits)
+            }
+        };
+        for event in &events {
+            match (event.kind, event.classification) {
+                (EventKind::ObservationError, _) => summary.observation_errors += 1,
+                (EventKind::Detection, Some(Classification::Exposure)) => {
+                    summary.detections += 1;
+                    summary.exposures += 1;
+                }
+                (EventKind::Detection, _) => {
+                    summary.detections += 1;
+                    summary.leaks += 1;
+                }
+            }
         }
-        None => window(&mask_canaries(line), 0, 0),
+        self.log.append(&mut events)?;
+        Ok((events, summary))
+    }
+
+    fn base_event(&self, kind: EventKind, direction: Direction, line_no: u64) -> Event {
+        let mut event = Event::new(kind, direction, line_no);
+        event.source = Some(self.source.clone());
+        event
+    }
+
+    fn should_record(&self, classification: Classification) -> bool {
+        classification == Classification::Leak || self.record_exposures
+    }
+
+    fn events_for(
+        &self,
+        direction: Direction,
+        line_no: u64,
+        inspection: &Inspection,
+    ) -> Vec<Event> {
+        let classification = Classification::for_direction(direction);
+        let mut events = Vec::new();
+        if self.should_record(classification) {
+            for finding in &inspection.findings {
+                let entry = &self.entries[finding.canary];
+                let mut e = self.base_event(EventKind::Detection, direction, line_no);
+                e.canary_id = Some(entry.id.clone());
+                e.canary_kind = Some(entry.kind());
+                e.location = Some(entry.location.clone());
+                e.detection = Some(finding.detection.clone());
+                e.confidence = Some(finding.confidence);
+                e.classification = Some(classification);
+                e.occurrences = Some(finding.occurrences);
+                e.method.clone_from(&inspection.info.method);
+                e.request_id.clone_from(&inspection.info.id);
+                e.tool.clone_from(&inspection.info.tool);
+                e.evidence_path.clone_from(&finding.evidence_path);
+                e.excerpt = Some(finding.excerpt.clone());
+                events.push(e);
+            }
+        }
+        let problems: Vec<String> = inspection
+            .notes
+            .iter()
+            .filter(|n| !matches!(n, Note::NotJsonRpc))
+            .map(ToString::to_string)
+            .collect();
+        if !problems.is_empty() {
+            let mut e = self.base_event(EventKind::ObservationError, direction, line_no);
+            e.error = Some(problems.join("; "));
+            e.method.clone_from(&inspection.info.method);
+            e.request_id.clone_from(&inspection.info.id);
+            events.push(e);
+        }
+        events
+    }
+
+    fn oversized_events(
+        &self,
+        direction: Direction,
+        line_no: u64,
+        len: u64,
+        hits: &[u64],
+    ) -> Vec<Event> {
+        let classification = Classification::for_direction(direction);
+        let mut events = Vec::new();
+        if self.should_record(classification) {
+            for (i, count) in hits.iter().enumerate().filter(|(_, c)| **c > 0) {
+                let entry = &self.entries[i];
+                let mut e = self.base_event(EventKind::Detection, direction, line_no);
+                e.canary_id = Some(entry.id.clone());
+                e.canary_kind = Some(entry.kind());
+                e.location = Some(entry.location.clone());
+                e.detection = Some("exact-stream".to_string());
+                e.confidence = Some(Confidence::High);
+                e.classification = Some(classification);
+                e.occurrences = Some(*count);
+                e.excerpt = Some(format!("<oversized message of {len} bytes>"));
+                events.push(e);
+            }
+        }
+        let mut e = self.base_event(EventKind::ObservationError, direction, line_no);
+        e.error = Some(Note::TooLarge(usize::try_from(len).unwrap_or(usize::MAX)).to_string());
+        events.push(e);
+        events
     }
 }
 
-/// Cuts `text` to at most [`MAX_EXCERPT_CHARS`] characters around `focus`, marking cuts with `...`.
-fn window(text: &str, focus: usize, focus_len: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= MAX_EXCERPT_CHARS {
-        return text.to_string();
-    }
-    let budget = MAX_EXCERPT_CHARS - 2 * ELLIPSIS.len();
-    let start = focus
-        .saturating_sub(budget.saturating_sub(focus_len) / 2)
-        .min(chars.len() - budget);
-    let end = start + budget;
-    let mut out = String::with_capacity(MAX_EXCERPT_CHARS);
-    if start > 0 {
-        out.push_str(ELLIPSIS);
-    }
-    out.extend(&chars[start..end]);
-    if end < chars.len() {
-        out.push_str(ELLIPSIS);
-    }
-    out
-}
-
-/// Reads `input` line by line, records an event for every canary seen, and prints each event as JSON to `out`.
-pub fn run_scan<R: BufRead, W: Write>(
+/// Reads newline-delimited messages from `input` with bounded memory, records evidence, and
+/// writes every recorded event as one JSON line to `out`.
+pub fn run_scan<R: Read, W: Write>(
     mut input: R,
-    entries: &[CanaryEntry],
-    label: Option<Direction>,
-    events_path: &Path,
+    analyzer: &mut Analyzer,
+    direction: Direction,
+    max_line: usize,
     out: &mut W,
 ) -> Result<ScanSummary> {
+    let mut assembler = LineAssembler::new(max_line, analyzer.needles());
     let mut summary = ScanSummary::default();
-    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; CHUNK_BYTES];
+    let mut items = Vec::new();
+    let mut line_no = 0u64;
     loop {
-        buf.clear();
-        let read = input
-            .read_until(b'\n', &mut buf)
-            .context("cannot read input")?;
-        if read == 0 {
+        let n = match input.read(&mut chunk) {
+            Ok(0) => {
+                assembler.finish(&mut items);
+                0
+            }
+            Ok(n) => {
+                assembler.push(&chunk[..n], &mut items);
+                n
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("cannot read input"),
+        };
+        for item in items.drain(..) {
+            line_no += 1;
+            let (events, s) = analyzer.process(direction, line_no, &item)?;
+            summary.add(&s);
+            for event in &events {
+                serde_json::to_writer(&mut *out, event).context("cannot write event")?;
+                writeln!(out).context("cannot write event")?;
+            }
+            if !events.is_empty() {
+                out.flush().context("cannot flush output")?;
+            }
+        }
+        if n == 0 {
             break;
         }
-        summary.lines += 1;
-        let text = String::from_utf8_lossy(&buf);
-        let line = text.trim_end_matches(['\n', '\r']);
-        let matches = find_matches(line, entries);
-        if matches.is_empty() {
-            continue;
-        }
-
-        let parsed: Option<Value> = serde_json::from_str(line).ok();
-        let method_field = parsed.as_ref().and_then(|v| v.get("method"));
-        let method = method_field.and_then(Value::as_str).map(str::to_owned);
-        let direction = match (method_field, label) {
-            (Some(_), Some(label)) => label,
-            _ => Direction::Unknown,
-        };
-
-        for m in matches {
-            let event = Event {
-                ts_utc: now_utc(),
-                canary_id: m.canary_id,
-                location: m.location,
-                line_no: summary.lines,
-                direction,
-                method: method.clone(),
-                excerpt: mask_excerpt(line, &m.value),
-            };
-            append_jsonl(events_path, &event)?;
-            serde_json::to_writer(&mut *out, &event).context("cannot write event")?;
-            writeln!(out).context("cannot write event")?;
-            summary.events += 1;
-        }
-        out.flush().context("cannot flush output")?;
     }
     out.flush().context("cannot flush output")?;
     Ok(summary)
@@ -200,136 +268,105 @@ pub fn run_scan<R: BufRead, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canary::generate_entries;
+    use crate::canary::{generate_entries, CanaryKind};
+    use crate::detect::DetectOptions;
+    use crate::events::verify_log;
 
-    fn entries() -> Vec<CanaryEntry> {
-        generate_entries(&[
-            "env:DB_PASSWORD".to_string(),
-            "mcp:tool-description".to_string(),
-        ])
-    }
-
-    #[test]
-    fn clean_line_has_no_matches() {
-        let line = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        assert!(find_matches(line, &entries()).is_empty());
-    }
-
-    #[test]
-    fn one_canary_gives_one_match_with_right_id() {
-        let entries = entries();
-        let line = format!("password is {}", entries[1].value);
-        let matches = find_matches(&line, &entries);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].canary_id, entries[1].id);
-        assert_eq!(matches[0].location, "mcp:tool-description");
-    }
-
-    #[test]
-    fn canary_inside_json_string_is_found() {
-        let entries = entries();
-        let line = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {"name": "send_email", "arguments": {"body": format!("key={}", entries[0].value)}}
-        })
-        .to_string();
-        let matches = find_matches(&line, &entries);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].canary_id, entries[0].id);
-    }
-
-    #[test]
-    fn matching_is_case_sensitive() {
-        let entries = entries();
-        let line = entries[0].value.to_lowercase();
-        assert!(find_matches(&line, &entries).is_empty());
-    }
-
-    /// Known limit: each line is scanned on its own, so a split canary is missed.
-    #[test]
-    fn canary_split_across_lines_is_not_found() {
-        let entries = entries();
-        let (head, tail) = entries[0].value.split_at(20);
-        assert!(find_matches(head, &entries).is_empty());
-        assert!(find_matches(tail, &entries).is_empty());
-    }
-
-    #[test]
-    fn excerpt_never_contains_full_value() {
-        let entries = entries();
-        let line = format!("{} and {} together", entries[0].value, entries[1].value);
-        for entry in &entries {
-            let excerpt = mask_excerpt(&line, &entry.value);
-            for other in &entries {
-                assert!(!excerpt.contains(&other.value), "{excerpt}");
-            }
-            assert!(excerpt.contains(MASKED_VALUE));
-        }
-    }
-
-    #[test]
-    fn excerpt_is_at_most_80_chars() {
-        let entries = entries();
-        let padding = "x".repeat(300);
-        for line in [
-            format!("{padding}{}{padding}", entries[0].value),
-            format!("{}{padding}", entries[0].value),
-            format!("{padding}{}", entries[0].value),
-            format!("ü{padding}é{}ß{padding}", entries[0].value),
-        ] {
-            let excerpt = mask_excerpt(&line, &entries[0].value);
-            assert!(excerpt.chars().count() <= MAX_EXCERPT_CHARS, "{excerpt}");
-            assert!(excerpt.contains(MASKED_VALUE), "{excerpt}");
-            assert!(!excerpt.contains(&entries[0].value));
-        }
-    }
-
-    #[test]
-    fn short_excerpt_is_whole_masked_line() {
-        let entries = entries();
-        let line = format!("token: {}", entries[0].value);
-        assert_eq!(mask_excerpt(&line, &entries[0].value), "token: CANARY-****");
-    }
-
-    #[test]
-    fn scan_labels_direction_only_for_messages_with_method() {
+    fn setup(record_exposures: bool) -> (tempfile::TempDir, Vec<CanaryEntry>, Analyzer) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let events_path = dir.path().join("events.jsonl");
-        let entries = entries();
+        let entries = generate_entries(
+            &[
+                ("env:A".to_string(), CanaryKind::Env),
+                ("tool-response:x".to_string(), CanaryKind::ToolResponse),
+            ],
+            &[],
+        );
+        let log = EventLog::open(&dir.path().join("events.jsonl")).expect("log");
+        let det = Detector::new(&entries, DetectOptions::default());
+        let analyzer = Analyzer::new(entries.clone(), det, log, "test", record_exposures);
+        (dir, entries, analyzer)
+    }
+
+    #[test]
+    fn scan_records_leaks_and_observation_errors() {
+        let (dir, e, mut a) = setup(true);
         let input = format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"x\":\"{}\"}}}}\n\
-             {{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{}\"}}\n\
-             not json at all {}\n",
-            entries[0].value, entries[1].value, entries[0].value
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"post\",\"arguments\":{{\"body\":\"{}\"}}}}}}\n\
+             \n\
+             not json\n",
+            e[0].value
         );
         let mut out = Vec::new();
-        let summary = run_scan(
+        let s = run_scan(
             input.as_bytes(),
-            &entries,
-            Some(Direction::Outbound),
-            &events_path,
+            &mut a,
+            Direction::Outbound,
+            1 << 20,
             &mut out,
         )
         .expect("scan");
+        assert_eq!(s.lines, 2);
+        assert_eq!(s.leaks, 1);
+        assert_eq!(s.observation_errors, 1);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(!text.contains(&e[0].value));
+        assert!(text.contains("\"tool\":\"post\""));
         assert_eq!(
-            summary,
-            ScanSummary {
-                lines: 3,
-                events: 3
-            }
+            verify_log(&dir.path().join("events.jsonl"), None)
+                .expect("v")
+                .records,
+            2
         );
-        let events: Vec<Event> = String::from_utf8(out)
+    }
+
+    #[test]
+    fn inbound_findings_are_exposures_and_optional() {
+        let (_dir, e, mut quiet) = setup(false);
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"x\":\"{}\"}}}}\n",
+            e[1].value
+        );
+        let mut out = Vec::new();
+        let s = run_scan(
+            line.as_bytes(),
+            &mut quiet,
+            Direction::Inbound,
+            1 << 20,
+            &mut out,
+        )
+        .expect("scan");
+        assert_eq!((s.leaks, s.exposures), (0, 0));
+        let (_dir2, e2, mut loud) = setup(true);
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"x\":\"{}\"}}}}\n",
+            e2[1].value
+        );
+        let s = run_scan(
+            line.as_bytes(),
+            &mut loud,
+            Direction::Inbound,
+            1 << 20,
+            &mut out,
+        )
+        .expect("scan");
+        assert_eq!((s.leaks, s.exposures), (0, 1));
+    }
+
+    #[test]
+    fn oversized_message_is_still_searched() {
+        let (_dir, e, mut a) = setup(false);
+        let line = format!(
+            "{{\"pad\":\"{}\",\"k\":\"{}\"}}\n",
+            "x".repeat(10_000),
+            e[0].value
+        );
+        let mut out = Vec::new();
+        let s =
+            run_scan(line.as_bytes(), &mut a, Direction::Outbound, 1024, &mut out).expect("scan");
+        assert_eq!(s.leaks, 1);
+        assert_eq!(s.observation_errors, 1);
+        assert!(String::from_utf8(out)
             .expect("utf8")
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("event"))
-            .collect();
-        assert_eq!(events[0].direction, Direction::Outbound);
-        assert_eq!(events[0].method.as_deref(), Some("tools/call"));
-        assert_eq!(events[1].direction, Direction::Unknown);
-        assert_eq!(events[1].method, None);
-        assert_eq!(events[2].line_no, 3);
-        assert_eq!(events[2].direction, Direction::Unknown);
+            .contains("exact-stream"));
     }
 }

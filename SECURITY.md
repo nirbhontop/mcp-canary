@@ -23,7 +23,23 @@ anonymous.
 
 ## Scope
 
-Examples of issues in scope: a canary value written unmasked to the events log
-or stdout, a crash on crafted input, path handling that writes outside the
-chosen directory. mcp-canary's documented limits (exact matching only, no
-blocking) are not vulnerabilities.
+In scope, for example:
+
+- a canary value written unmasked to the events log, stdout or stderr;
+- a crash, hang or unbounded memory use on crafted input (to `scan`, `monitor` or `serve`);
+- the monitor changing, dropping or reordering forwarded bytes;
+- a decoy tool that can be made to run commands, read or write files, or open connections;
+- path handling that writes outside the chosen directory, or through a symbolic link;
+- a modified, deleted or reordered events record that `verify-events` reports as intact;
+- a supported transformation (README, "Detection") that is not detected.
+
+Not vulnerabilities: the documented limits in the README's "Not detected" and "Threat model"
+sections. In particular, an attacker who can write the events log can forge a whole new
+chain; that is detected only with `verify-events --expect-head` and a head hash stored
+elsewhere. mcp-canary detects and records leaks; it does not block them.
+
+## Safe handling
+
+mcp-canary never needs real secrets. Do not put real credentials in a manifest or in a bug
+report. Canary values are fake by design, but treat `.canary/manifest.json` as private: it
+lists the values to watch for.
