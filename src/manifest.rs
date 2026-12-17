@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -110,8 +111,17 @@ impl Manifest {
                 path.display()
             );
         }
-        let text = fs::read_to_string(path)
+        // Read through a bounded reader too: the file may grow after the size check.
+        let mut text = String::new();
+        fs::File::open(path)
+            .and_then(|f| f.take(MAX_MANIFEST_BYTES + 1).read_to_string(&mut text))
             .with_context(|| format!("cannot read manifest {}", path.display()))?;
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            anyhow::bail!(
+                "manifest {} grew past the {MAX_MANIFEST_BYTES}-byte limit while being read",
+                path.display()
+            );
+        }
         let manifest: Manifest = serde_json::from_str(&text)
             .with_context(|| format!("manifest {} is not valid JSON", path.display()))?;
         manifest

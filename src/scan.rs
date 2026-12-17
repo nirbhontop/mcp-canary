@@ -6,15 +6,22 @@ use std::io::{Read, Write};
 use anyhow::{Context, Result};
 
 use crate::detect::stream::{Item, LineAssembler};
-use crate::detect::{Detector, Inspection, Note};
+use crate::detect::{Detector, Inspection, Note, Session};
 use crate::events::{Classification, Confidence, Direction, Event, EventKind, EventLog};
 use crate::jsonrpc::RequestTracker;
 use crate::manifest::CanaryEntry;
+use crate::text::{bound, traffic_label, MAX_PATH_BYTES};
 
 pub use crate::detect::{mask_canaries, mask_excerpt, MASKED_VALUE, MAX_EXCERPT_CHARS};
 
 /// Size of the read buffer used for scanning and monitoring.
 pub const CHUNK_BYTES: usize = 64 * 1024;
+/// Default number of recent messages (per direction) whose canary pieces are remembered.
+pub const DEFAULT_FRAGMENT_WINDOW: u64 = 32;
+/// Most canary pieces remembered per direction.
+pub const MAX_TRACKED_PIECES: usize = 512;
+/// Outstanding requests remembered per direction for response attribution.
+pub const MAX_TRACKED_REQUESTS: usize = 4096;
 
 /// Totals for a scan or monitoring session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,11 +61,25 @@ impl ScanSummary {
     }
 }
 
+/// The events produced for one message, before they are recorded.
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    /// Detection and observation-error events (not yet chained).
+    pub events: Vec<Event>,
+    /// Counts for these events.
+    pub summary: ScanSummary,
+    /// The inspection of a complete message (`None` for oversized messages).
+    pub inspection: Option<Inspection>,
+}
+
 /// Inspects messages, attributes findings, and appends evidence to the chained log.
+///
+/// Inspection ([`Analyzer::analyze`]) and recording ([`Analyzer::record`]) are separate
+/// steps, so a recording failure never stops inspection and alerting.
 #[derive(Debug)]
 pub struct Analyzer {
     entries: Vec<CanaryEntry>,
-    detector: Detector,
+    session: Session,
     tracker: RequestTracker,
     log: EventLog,
     source: String,
@@ -76,17 +97,33 @@ impl Analyzer {
     ) -> Self {
         Self {
             entries,
-            detector,
-            tracker: RequestTracker::new(4096),
+            session: Session::new(detector, DEFAULT_FRAGMENT_WINDOW, MAX_TRACKED_PIECES),
+            tracker: RequestTracker::new(MAX_TRACKED_REQUESTS),
             log,
             source: source.into(),
             record_exposures,
         }
     }
 
+    /// Remembers canary pieces for `window` messages per direction (0: within one message).
+    pub fn with_fragment_window(mut self, window: u64) -> Self {
+        self.session = Session::new(self.session.detector().clone(), window, MAX_TRACKED_PIECES);
+        self
+    }
+
     /// Returns the canary values being searched for.
     pub fn needles(&self) -> &[String] {
-        self.detector.values()
+        self.session.detector().values()
+    }
+
+    /// Returns the detector.
+    pub fn detector(&self) -> &Detector {
+        self.session.detector()
+    }
+
+    /// Returns the manifest entries, in detector order.
+    pub fn entries(&self) -> &[CanaryEntry] {
+        &self.entries
     }
 
     /// Returns the evidence log.
@@ -101,16 +138,35 @@ impl Analyzer {
         line_no: u64,
         item: &Item,
     ) -> Result<(Vec<Event>, ScanSummary)> {
+        let mut analysis = self.analyze(direction, line_no, item);
+        self.record(&mut analysis.events)?;
+        Ok((analysis.events, analysis.summary))
+    }
+
+    /// Appends events to the evidence log (sealing them into the chain).
+    pub fn record(&self, events: &mut [Event]) -> Result<()> {
+        self.log.append(events)
+    }
+
+    /// Inspects one assembled item and builds its events without recording them.
+    pub fn analyze(&mut self, direction: Direction, line_no: u64, item: &Item) -> Analysis {
         let mut summary = ScanSummary::default();
-        let mut events = match item {
+        let mut inspection_out = None;
+        let events = match item {
             Item::Line(bytes) => {
                 if bytes.iter().all(u8::is_ascii_whitespace) {
-                    return Ok((Vec::new(), summary));
+                    return Analysis {
+                        events: Vec::new(),
+                        summary,
+                        inspection: None,
+                    };
                 }
                 summary.lines = 1;
-                let mut inspection = self.detector.inspect_bytes(bytes);
-                self.tracker.observe(direction, &mut inspection.info);
-                self.events_for(direction, line_no, &inspection)
+                let mut inspection = self.session.inspect(direction, line_no, bytes);
+                let reused = self.tracker.observe(direction, &mut inspection.info);
+                let events = self.events_for(direction, line_no, &inspection, reused);
+                inspection_out = Some(inspection);
+                events
             }
             Item::Oversized { len, hits } => {
                 summary.lines = 1;
@@ -130,13 +186,16 @@ impl Analyzer {
                 }
             }
         }
-        self.log.append(&mut events)?;
-        Ok((events, summary))
+        Analysis {
+            events,
+            summary,
+            inspection: inspection_out,
+        }
     }
 
     fn base_event(&self, kind: EventKind, direction: Direction, line_no: u64) -> Event {
         let mut event = Event::new(kind, direction, line_no);
-        event.source = Some(self.source.clone());
+        event.source = Some(traffic_label(&self.source));
         event
     }
 
@@ -149,6 +208,7 @@ impl Analyzer {
         direction: Direction,
         line_no: u64,
         inspection: &Inspection,
+        reused_id: bool,
     ) -> Vec<Event> {
         let classification = Classification::for_direction(direction);
         let mut events = Vec::new();
@@ -163,25 +223,34 @@ impl Analyzer {
                 e.confidence = Some(finding.confidence);
                 e.classification = Some(classification);
                 e.occurrences = Some(finding.occurrences);
-                e.method.clone_from(&inspection.info.method);
-                e.request_id.clone_from(&inspection.info.id);
-                e.tool.clone_from(&inspection.info.tool);
-                e.evidence_path.clone_from(&finding.evidence_path);
+                e.method = inspection.info.method.as_deref().map(traffic_label);
+                e.request_id = inspection.info.id.as_deref().map(traffic_label);
+                e.tool = inspection.info.tool.as_deref().map(traffic_label);
+                e.evidence_path = finding
+                    .evidence_path
+                    .as_deref()
+                    .map(|p| bound(&mask_canaries(p), MAX_PATH_BYTES));
                 e.excerpt = Some(finding.excerpt.clone());
                 events.push(e);
             }
         }
-        let problems: Vec<String> = inspection
+        let mut problems: Vec<String> = inspection
             .notes
             .iter()
             .filter(|n| !matches!(n, Note::NotJsonRpc))
             .map(ToString::to_string)
             .collect();
+        if reused_id {
+            problems.push(
+                "request id reused while an earlier request with the same id was outstanding; responses may be attributed to the wrong method"
+                    .to_string(),
+            );
+        }
         if !problems.is_empty() {
             let mut e = self.base_event(EventKind::ObservationError, direction, line_no);
             e.error = Some(problems.join("; "));
-            e.method.clone_from(&inspection.info.method);
-            e.request_id.clone_from(&inspection.info.id);
+            e.method = inspection.info.method.as_deref().map(traffic_label);
+            e.request_id = inspection.info.id.as_deref().map(traffic_label);
             events.push(e);
         }
         events

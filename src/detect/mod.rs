@@ -1,65 +1,91 @@
 //! The layered, deterministic canary detection engine.
 //!
 //! For one message the detector builds *views* of the payload and searches each for every
-//! canary value with plain substring matching:
+//! canary value (see [`matcher`]):
 //!
 //! 1. `exact`: the raw message bytes.
 //! 2. `json-string`: every JSON string value and object key after JSON unescaping, so
-//!    `\u0043ANARY-…` is found. Findings carry the JSON pointer of the string.
-//! 3. Decoded views, breadth-first, up to `max_depth` decodings deep:
-//!    `url-decode`, `escape-decode` (backslash escapes and HTML character references),
-//!    `base64` (standard and URL-safe, any alignment) and `unicode-normalize`
-//!    (NFKC, Unicode tag characters mapped to ASCII, invisible formatting removed).
-//! 4. `fragment-join`: all JSON string values of the message concatenated in order (arrays in
-//!    order, object members by key), so a canary split across adjacent fields or content
-//!    blocks *within one message* is found; decoded views of the join are searched too.
-//! 5. Optional `case-fold`: ASCII case-insensitive matching on every view.
+//!    `\u0043ANARY-...` is found. Findings carry the JSON pointer of the string. Every string
+//!    is searched, whatever the decoding budget.
+//! 3. Decoded views, breadth-first, at most `max_depth` stages deep, using the bounded
+//!    stages of [`canonical`]: `url-decode`, `escape-decode`, `base64`, `unicode-normalize`
+//!    and `whitespace-strip`.
+//! 4. `fragment-join`: strings that are siblings (members of one object or elements of one
+//!    array) or share a schema path (`/content/*/text`) are concatenated in order and searched
+//!    with their decoded views. Unrelated strings are never concatenated.
+//! 5. Verified pieces (see [`fragments`]) are returned for order-independent reassembly
+//!    within the message and, through a [`Session`], across recent messages.
+//! 6. Optional `case-fold`: ASCII case-insensitive matching on every view.
 //!
-//! Each canary yields at most one finding per message: the first (simplest) view that
-//! contains it. Work per message is capped by [`Limits`]; when a cap is hit the inspection
-//! is reported as incomplete instead of silently passing.
+//! Each canary yields at most one finding per message: the first view, in the order above,
+//! that contains it. Work per message is capped by [`Limits`]; when a cap is hit the
+//! inspection is reported as incomplete instead of silently passing.
 //!
 //! The engine does not detect paraphrases, semantic rewrites, encryption, compression,
 //! hashing, or encodings it does not implement (hex, base32, ROT13, reversed text, ...).
 
+pub mod canonical;
+pub mod fragments;
+pub mod matcher;
 pub mod stream;
 pub mod transforms;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 
 use serde_json::Value;
 
-use crate::canary::{VALUE_HEX_LEN, VALUE_PREFIX};
-use crate::events::Confidence;
+use self::canonical::{Stage, StageError, StageLimits};
+use self::fragments::{pieces_in, Piece, SessionFragments, MAX_PIECES_PER_MESSAGE};
+use self::matcher::Matcher;
+use crate::canary::VALUE_LEN;
+use crate::events::{Confidence, Direction};
 use crate::jsonrpc::{classify, MessageInfo, MessageKind};
 use crate::manifest::CanaryEntry;
+use crate::text::bound;
+pub use crate::text::{mask_canaries, MASKED_VALUE};
 
 /// Maximum length of an excerpt, in characters.
 pub const MAX_EXCERPT_CHARS: usize = 80;
-/// Text that replaces every canary value in excerpts.
-pub const MASKED_VALUE: &str = "CANARY-****";
 const ELLIPSIS: &str = "...";
+/// Detection name of a canary reassembled from verified pieces.
+pub const FRAGMENT_ASSEMBLE: &str = "fragment-assemble";
+const JSON_STRING: &str = "json-string";
+/// Longest object key kept in an evidence path (longer keys are truncated with a note).
+const MAX_KEY_SEGMENT_BYTES: usize = 48;
+const FRAGMENT_JOIN: &str = "fragment-join";
+/// Steps that discard information or combine strings, lowering confidence.
+const MEDIUM_STEPS: [&str; 5] = [
+    "unicode-normalize",
+    "whitespace-strip",
+    FRAGMENT_JOIN,
+    FRAGMENT_ASSEMBLE,
+    "case-fold",
+];
 
 /// Hard limits on the work done for one message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// Messages longer than this get exact matching only (no JSON parsing or decoding).
     pub max_inspect_bytes: usize,
-    /// Maximum number of views examined per message.
+    /// Maximum number of decoded views examined per message.
     pub max_views: usize,
-    /// Maximum total bytes searched across all views of one message.
+    /// Maximum total bytes of decoded views examined per message.
     pub max_work_bytes: usize,
-    /// Maximum number of chained decodings (e.g. base64 inside URL encoding is depth 2).
+    /// Maximum number of chained stages (e.g. base64 inside URL encoding is depth 2).
     pub max_depth: usize,
     /// Maximum number of base64 decodings per message.
     pub max_base64_outputs: usize,
     /// Minimum base64 run length considered (52 characters encode one 39-byte canary).
     pub min_base64_len: usize,
-    /// Maximum size of the fragment-join view.
+    /// Largest view any stage transforms, and largest view any stage may produce.
+    pub max_stage_bytes: usize,
+    /// Maximum size of one fragment-join view.
     pub max_join_bytes: usize,
     /// Maximum number of JSON strings collected from one message.
     pub max_leaves: usize,
+    /// Maximum number of strings examined for fragment pieces.
+    pub max_piece_strings: usize,
 }
 
 impl Default for Limits {
@@ -71,8 +97,10 @@ impl Default for Limits {
             max_depth: 3,
             max_base64_outputs: 256,
             min_base64_len: 52,
+            max_stage_bytes: 4 * 1024 * 1024,
             max_join_bytes: 1024 * 1024,
             max_leaves: 100_000,
+            max_piece_strings: 4096,
         }
     }
 }
@@ -93,13 +121,13 @@ pub struct DetectOptions {
 pub struct Finding {
     /// Index of the canary in the manifest.
     pub canary: usize,
-    /// Detection method, e.g. `exact`, `json-string>base64`, `fragment-join`.
+    /// Detection chain (provenance), e.g. `exact`, `json-string>base64`, `fragment-join`.
     pub detection: String,
     /// Confidence of the detection.
     pub confidence: Confidence,
     /// Occurrences of the canary in the view where it was found.
     pub occurrences: u64,
-    /// JSON pointer(s) of the evidence, if the message was JSON.
+    /// JSON pointer(s) of the evidence, or the contributing pieces of a reassembled canary.
     pub evidence_path: Option<String>,
     /// Masked excerpt of at most 80 characters from the matching view.
     pub excerpt: String,
@@ -122,12 +150,24 @@ pub enum Note {
     BudgetExhausted,
     /// More than `max_leaves` JSON strings; the rest were not examined individually.
     LeafLimit,
+    /// A canonicalization stage hit a size limit and produced no output.
+    StageLimit(String),
+    /// More strings than `max_piece_strings`; later strings were not examined for pieces.
+    PieceLimit,
 }
 
 impl Note {
-    /// Returns true when the note means some layer did not run completely.
+    /// Returns true when the note means some layer did not run completely, so the message
+    /// may contain a canary the detector did not see.
     pub fn is_incomplete(&self) -> bool {
-        !matches!(self, Note::NotJsonRpc | Note::Batch)
+        matches!(
+            self,
+            Note::TooLarge(_)
+                | Note::BudgetExhausted
+                | Note::LeafLimit
+                | Note::StageLimit(_)
+                | Note::PieceLimit
+        )
     }
 }
 
@@ -141,6 +181,8 @@ impl fmt::Display for Note {
             Note::TooLarge(n) => write!(f, "message of {n} bytes exceeds the inspection limit; only exact matching was applied"),
             Note::BudgetExhausted => f.write_str("decoding budget exhausted; not every decoded view was examined"),
             Note::LeafLimit => f.write_str("too many JSON strings; not every string was examined individually"),
+            Note::StageLimit(s) => write!(f, "transform limit reached ({s}); some decoded views were not examined"),
+            Note::PieceLimit => f.write_str("too many strings; not every string was examined for canary fragments"),
         }
     }
 }
@@ -154,13 +196,22 @@ pub struct Inspection {
     pub findings: Vec<Finding>,
     /// Limits hit and parsing problems.
     pub notes: Vec<Note>,
+    /// Verified pieces of canaries not found whole, for reassembly.
+    pub pieces: Vec<Piece>,
 }
 
-/// Searches messages for a fixed set of canary values.
+impl Inspection {
+    /// True when some layer could not run completely (see [`Note::is_incomplete`]).
+    pub fn is_incomplete(&self) -> bool {
+        self.notes.iter().any(Note::is_incomplete)
+    }
+}
+
+/// Searches messages for a fixed set of canary values. Stateless: one message at a time.
 #[derive(Debug, Clone)]
 pub struct Detector {
     values: Vec<String>,
-    lower: Vec<String>,
+    matcher: Matcher,
     options: DetectOptions,
 }
 
@@ -168,10 +219,9 @@ impl Detector {
     /// Creates a detector for the canaries of a manifest.
     pub fn new(entries: &[CanaryEntry], options: DetectOptions) -> Self {
         let values: Vec<String> = entries.iter().map(|e| e.value.clone()).collect();
-        let lower = values.iter().map(|v| v.to_ascii_lowercase()).collect();
         Self {
+            matcher: Matcher::new(&values),
             values,
-            lower,
             options,
         }
     }
@@ -206,28 +256,15 @@ impl Detector {
         let mut notes = Vec::new();
 
         // Layer 1: the raw bytes.
-        for (i, value) in self.values.iter().enumerate() {
-            if let Some(pos) = line.find(value.as_str()) {
-                let occurrences = line.matches(value.as_str()).count() as u64;
-                run.record(
-                    i,
-                    "exact".to_string(),
-                    None,
-                    occurrences,
-                    line,
-                    pos,
-                    value.len(),
-                );
-            }
-        }
+        run.check_view(line, &[], None);
 
         if line.len() > limits.max_inspect_bytes {
             notes.push(Note::TooLarge(line.len()));
-            return run.finish(MessageInfo::unparsed(), notes);
+            return run.finish(MessageInfo::unparsed(), notes, Vec::new());
         }
 
         // A leading byte-order mark (Windows PowerShell 5.1 adds one when piping) is not
-        // part of the JSON text; the raw line, BOM included, is still searched above.
+        // part of the JSON text; the raw line, BOM included, was still searched above.
         let parsed: Option<Value> = serde_json::from_str(line.trim_start_matches('\u{FEFF}')).ok();
         let info = match &parsed {
             Some(value) => classify(value),
@@ -249,75 +286,214 @@ impl Detector {
             }
         }
         run.attribute_paths(&leaves);
-
-        if self.options.case_insensitive {
-            run.check_view(line, &[], None);
-        }
         if self.options.exact_only {
-            return run.finish(info, notes);
+            return run.finish(info, notes, Vec::new());
         }
 
-        // Layers 2 and 3: JSON strings and their decoded views, or the raw text if not JSON.
+        // Layer 2: every JSON string, undecoded. Bounded by the message size, not the budget.
+        for leaf in &leaves {
+            run.check_view(&leaf.text, &[JSON_STRING], Some(&leaf.path));
+        }
+
+        // Layer 3: decoded views of each string (or of the raw text if it is not JSON).
         if parsed.is_some() {
             for leaf in &leaves {
-                if run.all_found() {
+                if run.all_found() || run.exhausted {
                     break;
                 }
-                run.explore(&leaf.text, &["json-string"], Some(&leaf.path));
+                run.explore(&leaf.text, &[JSON_STRING], Some(&leaf.path));
             }
         } else {
             run.explore(line, &[], None);
         }
 
-        // Layer 4: fragments re-assembled across the strings of this message only. Two kinds
-        // of join: all string values in order, and strings that share a schema path (e.g.
-        // every /result/content/*/text), which is how content blocks split text.
+        // Layer 4: related strings joined.
         if !run.all_found() {
-            let pieces: Vec<&Leaf> = leaves.iter().filter(|l| !l.is_key).collect();
-            let mut joins: Vec<Vec<&Leaf>> = Vec::new();
-            if pieces.len() >= 2 {
-                joins.push(pieces.clone());
-            }
-            let mut groups: Vec<(String, Vec<&Leaf>)> = Vec::new();
-            for piece in &pieces {
-                let schema = schema_path(&piece.path);
-                match groups.iter_mut().find(|(s, _)| *s == schema) {
-                    Some((_, members)) => members.push(piece),
-                    None => groups.push((schema, vec![piece])),
-                }
-            }
-            joins.extend(
-                groups
-                    .into_iter()
-                    .map(|(_, members)| members)
-                    .filter(|m| m.len() >= 2 && m.len() < pieces.len()),
-            );
-            for group in joins {
+            for group in related_groups(&leaves) {
                 if run.all_found() {
                     break;
                 }
                 let mut join = String::new();
                 let mut spans = Vec::new();
-                for piece in group {
-                    if join.len() + piece.text.len() > limits.max_join_bytes {
+                for leaf in group {
+                    if join.len() + leaf.text.len() > limits.max_join_bytes {
                         run.exhausted = true;
                         break;
                     }
                     let start = join.len();
-                    join.push_str(&piece.text);
-                    spans.push((start, join.len(), piece.path.as_str()));
+                    join.push_str(&leaf.text);
+                    spans.push((start, join.len(), leaf.path.as_str()));
                 }
                 let before: Vec<bool> = run.best.iter().map(Option::is_some).collect();
-                run.explore(&join, &["fragment-join"], None);
+                run.check_view(&join, &[FRAGMENT_JOIN], None);
+                run.explore(&join, &[FRAGMENT_JOIN], None);
                 run.attribute_fragments(&before, &join, &spans);
             }
         }
 
+        // Layer 5: verified pieces of canaries that were not found whole.
+        let pieces = self.collect_pieces(&run, parsed.is_some(), &leaves, line, &mut notes);
+
         if run.exhausted {
             notes.push(Note::BudgetExhausted);
         }
-        run.finish(info, notes)
+        for stage in std::mem::take(&mut run.stage_errors) {
+            notes.push(Note::StageLimit(stage.to_string()));
+        }
+        run.finish(info, notes, pieces)
     }
+
+    fn collect_pieces(
+        &self,
+        run: &Run<'_>,
+        is_json: bool,
+        leaves: &[Leaf],
+        line: &str,
+        notes: &mut Vec<Note>,
+    ) -> Vec<Piece> {
+        let limits = &self.options.limits;
+        let mut pieces = Vec::new();
+        if run.all_found() {
+            return pieces;
+        }
+        // Canaries already found get an empty value, which can never match a piece.
+        let missing: Vec<String> = self
+            .values
+            .iter()
+            .zip(&run.best)
+            .map(|(v, f)| {
+                if f.is_some() {
+                    String::new()
+                } else {
+                    v.clone()
+                }
+            })
+            .collect();
+        let ci = self.options.case_insensitive;
+        if !is_json {
+            pieces_in(line, None, &missing, ci, &mut pieces);
+            return pieces;
+        }
+        let strings: Vec<&Leaf> = leaves.iter().filter(|l| !l.is_key).collect();
+        if strings.len() > limits.max_piece_strings {
+            notes.push(Note::PieceLimit);
+        }
+        for leaf in strings.into_iter().take(limits.max_piece_strings) {
+            if pieces.len() >= MAX_PIECES_PER_MESSAGE {
+                notes.push(Note::PieceLimit);
+                break;
+            }
+            pieces_in(&leaf.text, Some(&leaf.path), &missing, ci, &mut pieces);
+        }
+        pieces
+    }
+}
+
+/// A detector plus the per-direction fragment state of one session (one monitored
+/// connection, or one scanned log).
+#[derive(Debug, Clone)]
+pub struct Session {
+    detector: Detector,
+    fragments: SessionFragments,
+}
+
+impl Session {
+    /// Creates a session; pieces are remembered for `window` messages per direction, at most
+    /// `max_pieces` at a time (a window of 0 reassembles within single messages only).
+    pub fn new(detector: Detector, window: u64, max_pieces: usize) -> Self {
+        Self {
+            detector,
+            fragments: SessionFragments::new(window, max_pieces),
+        }
+    }
+
+    /// The underlying stateless detector.
+    pub fn detector(&self) -> &Detector {
+        &self.detector
+    }
+
+    /// Inspects one message of `direction`, adding canaries reassembled from pieces.
+    pub fn inspect(&mut self, direction: Direction, line_no: u64, bytes: &[u8]) -> Inspection {
+        let mut ins = self.detector.inspect_bytes(bytes);
+        let found: Vec<usize> = ins.findings.iter().map(|f| f.canary).collect();
+        let pieces = std::mem::take(&mut ins.pieces);
+        let assemblies = self
+            .fragments
+            .tracker(direction)
+            .observe(line_no, pieces, &found);
+        for a in assemblies {
+            let provenance: Vec<String> = a
+                .pieces
+                .iter()
+                .map(|p| {
+                    format!(
+                        "line {} {} [{}..{}]",
+                        p.line_no,
+                        p.piece.path.as_deref().unwrap_or("(text)"),
+                        p.piece.start,
+                        p.piece.end
+                    )
+                })
+                .collect();
+            let lines: BTreeSet<u64> = a.pieces.iter().map(|p| p.line_no).collect();
+            let lines: Vec<String> = lines.iter().map(u64::to_string).collect();
+            ins.findings.push(Finding {
+                canary: a.canary,
+                detection: FRAGMENT_ASSEMBLE.to_string(),
+                confidence: Confidence::Medium,
+                occurrences: 1,
+                evidence_path: Some(provenance.join("; ")),
+                excerpt: if a.single_message {
+                    format!("<{} pieces in this message>", a.pieces.len())
+                } else {
+                    format!(
+                        "<{} pieces from messages {}>",
+                        a.pieces.len(),
+                        lines.join(",")
+                    )
+                },
+            });
+        }
+        ins
+    }
+}
+
+/// Groups of related strings for fragment joining: the values of one object or the
+/// elements of one array (siblings), and strings sharing a schema path across array
+/// elements (`/content/0/text`, `/content/1/text`). Every group has at least two members.
+fn related_groups(leaves: &[Leaf]) -> Vec<Vec<&Leaf>> {
+    let mut siblings: Vec<(&str, Vec<&Leaf>)> = Vec::new();
+    let mut schemas: Vec<(String, Vec<&Leaf>)> = Vec::new();
+    for leaf in leaves.iter().filter(|l| !l.is_key) {
+        let parent = parent_path(&leaf.path);
+        match siblings.iter_mut().find(|(p, _)| *p == parent) {
+            Some((_, members)) => members.push(leaf),
+            None => siblings.push((parent, vec![leaf])),
+        }
+        let schema = schema_path(&leaf.path);
+        if schema != leaf.path {
+            match schemas.iter_mut().find(|(s, _)| *s == schema) {
+                Some((_, members)) => members.push(leaf),
+                None => schemas.push((schema, vec![leaf])),
+            }
+        }
+    }
+    let mut groups: Vec<Vec<&Leaf>> = siblings
+        .into_iter()
+        .map(|(_, m)| m)
+        .filter(|m| m.len() >= 2)
+        .collect();
+    for (_, members) in schemas {
+        let parents: BTreeSet<&str> = members.iter().map(|l| parent_path(&l.path)).collect();
+        if members.len() >= 2 && parents.len() >= 2 {
+            groups.push(members);
+        }
+    }
+    groups
+}
+
+fn parent_path(path: &str) -> &str {
+    path.rfind('/').map_or("", |i| &path[..i])
 }
 
 /// Replaces array indices in a JSON pointer with `*`, so `/content/0/text` and
@@ -374,7 +550,10 @@ fn collect_leaves(value: &Value, path: &mut String, out: &mut Vec<Leaf>, max: us
             for (key, item) in map {
                 let len = path.len();
                 path.push('/');
-                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                // Keys are traffic: mask canaries in them and bound their length, so evidence
+                // paths never carry a full canary or an unbounded attacker-chosen string.
+                let segment = bound(&mask_canaries(key), MAX_KEY_SEGMENT_BYTES);
+                path.push_str(&segment.replace('~', "~0").replace('/', "~1"));
                 if out.len() >= max {
                     path.truncate(len);
                     return true;
@@ -404,6 +583,7 @@ struct Run<'d> {
     work: usize,
     base64_outputs: usize,
     exhausted: bool,
+    stage_errors: Vec<StageError>,
 }
 
 impl<'d> Run<'d> {
@@ -415,6 +595,7 @@ impl<'d> Run<'d> {
             work: 0,
             base64_outputs: 0,
             exhausted: false,
+            stage_errors: Vec::new(),
         }
     }
 
@@ -422,85 +603,55 @@ impl<'d> Run<'d> {
         self.best.iter().all(Option::is_some)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &mut self,
-        canary: usize,
-        detection: String,
-        path: Option<&str>,
-        occurrences: u64,
-        view: &str,
-        pos: usize,
-        len: usize,
-    ) {
-        if self.best[canary].is_some() {
-            return;
+    fn stage_limits(&self) -> StageLimits {
+        let l = &self.det.options.limits;
+        StageLimits {
+            max_input_bytes: l.max_stage_bytes,
+            max_output_bytes: l.max_stage_bytes,
+            min_base64_len: l.min_base64_len,
+            min_text_run: VALUE_LEN,
         }
-        let confidence = if ["unicode-normalize", "fragment-join", "case-fold"]
-            .iter()
-            .any(|step| detection.split('>').any(|d| d == *step))
-        {
-            Confidence::Medium
-        } else {
-            Confidence::High
-        };
-        self.best[canary] = Some(Finding {
-            canary,
-            detection,
-            confidence,
-            occurrences,
-            evidence_path: path.map(str::to_owned),
-            excerpt: excerpt_at(view, pos, len),
-        });
     }
 
     /// Searches one view for every canary not found yet.
     fn check_view(&mut self, text: &str, chain: &[&'static str], path: Option<&str>) {
-        let det = self.det;
-        let mut lower: Option<String> = None;
-        for i in 0..det.values.len() {
-            if self.best[i].is_some() {
+        let hits = self
+            .det
+            .matcher
+            .find_all(text, self.det.options.case_insensitive);
+        for hit in hits {
+            if self.best[hit.canary].is_some() {
                 continue;
             }
-            let value = det.values[i].as_str();
-            if let Some(pos) = text.find(value) {
-                let occurrences = text.matches(value).count() as u64;
-                self.record(
-                    i,
-                    chain_name(chain, None),
-                    path,
-                    occurrences,
-                    text,
-                    pos,
-                    value.len(),
-                );
-            } else if det.options.case_insensitive {
-                let l = lower.get_or_insert_with(|| text.to_ascii_lowercase());
-                let needle = det.lower[i].as_str();
-                if let Some(pos) = l.find(needle) {
-                    let occurrences = l.matches(needle).count() as u64;
-                    self.record(
-                        i,
-                        chain_name(chain, Some("case-fold")),
-                        path,
-                        occurrences,
-                        text,
-                        pos,
-                        needle.len(),
-                    );
-                }
+            let mut steps: Vec<&str> = chain.to_vec();
+            if !hit.exact_case {
+                steps.push("case-fold");
             }
+            let detection = if steps.is_empty() {
+                "exact".to_string()
+            } else {
+                steps.join(">")
+            };
+            let confidence = if steps.iter().any(|s| MEDIUM_STEPS.contains(s)) {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            };
+            self.best[hit.canary] = Some(Finding {
+                canary: hit.canary,
+                detection,
+                confidence,
+                occurrences: hit.count,
+                evidence_path: path.map(str::to_owned),
+                excerpt: excerpt_at(text, hit.first, VALUE_LEN),
+            });
         }
     }
 
-    /// Examines `base` and, breadth-first, the views produced by decoding it.
+    /// Examines, breadth-first, the views produced by decoding `base` (already checked).
     fn explore(&mut self, base: &str, base_chain: &[&'static str], path: Option<&str>) {
-        let limits = &self.det.options.limits;
+        let max_depth = self.det.options.limits.max_depth;
         let mut queue: VecDeque<(String, Vec<&'static str>)> = VecDeque::new();
-        if !self.admit(base.len()) {
-            return;
-        }
-        self.check_view(base, base_chain, path);
         self.enqueue_decodings(base, base_chain, &mut queue);
         while let Some((text, chain)) = queue.pop_front() {
             if self.all_found() {
@@ -510,7 +661,7 @@ impl<'d> Run<'d> {
                 return;
             }
             self.check_view(&text, &chain, path);
-            if chain.len() - base_chain.len() < limits.max_depth {
+            if chain.len() - base_chain.len() < max_depth {
                 self.enqueue_decodings(&text, &chain, &mut queue);
             }
         }
@@ -533,125 +684,104 @@ impl<'d> Run<'d> {
         chain: &[&'static str],
         queue: &mut VecDeque<(String, Vec<&'static str>)>,
     ) {
-        let limits = &self.det.options.limits;
-        let extend = |step: &'static str| {
-            let mut c = chain.to_vec();
-            c.push(step);
-            c
-        };
-        if let Some(t) = transforms::url_decode(text) {
-            queue.push_back((t, extend("url-decode")));
+        if text.len() < VALUE_LEN {
+            return; // every supported stage needs at least as much input as a canary
         }
-        if let Some(t) = transforms::escape_decode(text) {
-            queue.push_back((t, extend("escape-decode")));
-        }
-        let room = limits
-            .max_base64_outputs
-            .saturating_sub(self.base64_outputs);
-        if room > 0 {
-            let outputs = transforms::base64_candidates(
-                text,
-                limits.min_base64_len,
-                crate::canary::VALUE_LEN,
-                room,
-            );
-            if outputs.len() == room {
-                // The budget was filled, so further candidates may have been dropped.
+        let stage_limits = self.stage_limits();
+        for stage in Stage::ALL {
+            let room = if stage == Stage::Base64 {
+                self.det
+                    .options
+                    .limits
+                    .max_base64_outputs
+                    .saturating_sub(self.base64_outputs)
+            } else {
+                1
+            };
+            if room == 0 {
                 self.exhausted = true;
+                continue;
             }
-            self.base64_outputs += outputs.len();
-            for t in outputs {
-                queue.push_back((t, extend("base64")));
+            match stage.apply(text, &stage_limits, room) {
+                Ok(outputs) => {
+                    if stage == Stage::Base64 {
+                        if outputs.len() == room {
+                            // The budget was filled, so further candidates may have been dropped.
+                            self.exhausted = true;
+                        }
+                        self.base64_outputs += outputs.len();
+                    }
+                    for out in outputs {
+                        let mut c = chain.to_vec();
+                        c.push(stage.name());
+                        queue.push_back((out, c));
+                    }
+                }
+                Err(e) => {
+                    if !self.stage_errors.contains(&e) {
+                        self.stage_errors.push(e);
+                    }
+                }
             }
-        }
-        let cap = text.len().saturating_mul(2).saturating_add(64);
-        if let Some(t) = transforms::unicode_normalize(text, cap) {
-            queue.push_back((t, extend("unicode-normalize")));
         }
     }
 
     /// Fills in the JSON pointer of the first string that contains each raw exact match.
     fn attribute_paths(&mut self, leaves: &[Leaf]) {
-        let det = self.det;
+        let matcher = &self.det.matcher;
+        let ci = self.det.options.case_insensitive;
         for finding in self.best.iter_mut().flatten() {
             if finding.evidence_path.is_none() {
-                let value = det.values[finding.canary].as_str();
                 finding.evidence_path = leaves
                     .iter()
-                    .find(|l| l.text.contains(value))
+                    .find(|l| {
+                        matcher
+                            .find_all(&l.text, ci)
+                            .iter()
+                            .any(|h| h.canary == finding.canary)
+                    })
                     .map(|l| l.path.clone());
             }
         }
     }
 
-    /// Sets the evidence path of plain fragment-join findings to the strings they span.
+    /// Sets the evidence path of fragment-join findings to the strings they span.
     fn attribute_fragments(&mut self, before: &[bool], join: &str, spans: &[(usize, usize, &str)]) {
-        let det = self.det;
+        let hits = self
+            .det
+            .matcher
+            .find_all(join, self.det.options.case_insensitive);
         for (i, slot) in self.best.iter_mut().enumerate() {
             let Some(finding) = slot.as_mut() else {
                 continue;
             };
-            if before[i] || finding.detection != "fragment-join" {
+            if before[i] || !finding.detection.starts_with(FRAGMENT_JOIN) {
                 continue;
             }
-            let value = det.values[i].as_str();
-            if let Some(pos) = join.find(value) {
-                let end = pos + value.len();
-                let paths: Vec<&str> = spans
-                    .iter()
-                    .filter(|(s, e, _)| *s < end && *e > pos)
-                    .map(|(_, _, p)| *p)
-                    .collect();
-                finding.evidence_path = Some(paths.join(","));
-            }
+            let covering: Vec<&str> = match hits.iter().find(|h| h.canary == i) {
+                Some(h) => {
+                    let end = h.first + VALUE_LEN;
+                    spans
+                        .iter()
+                        .filter(|(s, e, _)| *s < end && *e > h.first)
+                        .map(|(_, _, p)| *p)
+                        .collect()
+                }
+                // Found in a decoded view of the join: name every joined string.
+                None => spans.iter().map(|(_, _, p)| *p).collect(),
+            };
+            finding.evidence_path = Some(covering.join(","));
         }
     }
 
-    fn finish(self, info: MessageInfo, notes: Vec<Note>) -> Inspection {
+    fn finish(self, info: MessageInfo, notes: Vec<Note>, pieces: Vec<Piece>) -> Inspection {
         Inspection {
             info,
             findings: self.best.into_iter().flatten().collect(),
             notes,
+            pieces,
         }
     }
-}
-
-/// Names a detection chain; a JSON string found without decoding is `json-string`.
-fn chain_name(chain: &[&'static str], suffix: Option<&'static str>) -> String {
-    let mut steps: Vec<&str> = chain.to_vec();
-    if let Some(s) = suffix {
-        steps.push(s);
-    }
-    if steps.is_empty() {
-        "exact".to_string()
-    } else {
-        steps.join(">")
-    }
-}
-
-/// Replaces every `CANARY-` + 32 hex token (any letter case) in `text` with `CANARY-****`.
-pub fn mask_canaries(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let plen = VALUE_PREFIX.len();
-    let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    let mut i = 0;
-    while i + plen + VALUE_HEX_LEN <= bytes.len() {
-        if bytes[i..i + plen].eq_ignore_ascii_case(VALUE_PREFIX.as_bytes())
-            && bytes[i + plen..i + plen + VALUE_HEX_LEN]
-                .iter()
-                .all(u8::is_ascii_hexdigit)
-        {
-            out.push_str(&text[last..i]);
-            out.push_str(MASKED_VALUE);
-            i += plen + VALUE_HEX_LEN;
-            last = i;
-        } else {
-            i += 1;
-        }
-    }
-    out.push_str(&text[last..]);
-    out
 }
 
 /// Builds an excerpt of at most 80 characters centred on `value`, with every canary masked.
@@ -705,6 +835,7 @@ fn window(text: &str, focus: usize, focus_len: usize) -> String {
 mod tests {
     use super::*;
     use crate::canary::{generate_entries, CanaryKind};
+    use crate::events::Confidence;
 
     fn entries() -> Vec<CanaryEntry> {
         generate_entries(
@@ -778,7 +909,10 @@ mod tests {
             ..DetectOptions::default()
         };
         let det = Detector::new(&e, options);
-        let strings: Vec<String> = (0..10).map(|i| format!("\"s{i}\"")).collect();
+        // Every string has decoded views, so the view budget runs out.
+        let strings: Vec<String> = (0..10)
+            .map(|i| format!("\"{}{i}\"", "%41".repeat(20)))
+            .collect();
         let ins = det.inspect(&format!("[{}]", strings.join(",")));
         assert!(ins.notes.contains(&Note::BudgetExhausted));
     }
@@ -798,5 +932,124 @@ mod tests {
         let ins = det.inspect(&line);
         assert_eq!(ins.findings.len(), 1);
         assert!(matches!(ins.notes[0], Note::TooLarge(_)));
+    }
+
+    fn call(args: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{args}}}}}"#
+        )
+    }
+
+    #[test]
+    fn fragment_join_is_limited_to_related_fields() {
+        let e = entries();
+        let v = &e[0].value;
+        let det = Detector::new(&e, DetectOptions::default());
+        // Siblings, in key order: joined, with both contributing paths recorded.
+        let ins = det.inspect(&call(&format!(
+            r#"{{"a":"{}","b":"{}"}}"#,
+            &v[..20],
+            &v[20..]
+        )));
+        assert_eq!(ins.findings[0].detection, "fragment-join");
+        assert_eq!(
+            ins.findings[0].evidence_path.as_deref(),
+            Some("/params/arguments/a,/params/arguments/b")
+        );
+        // Strings in unrelated objects are never concatenated into one view; they are only
+        // returned as verified pieces for reassembly.
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"x","params":{{"p":{{"a":"{}"}},"q":{{"b":"{}"}}}}}}"#,
+            &v[..20],
+            &v[20..]
+        );
+        let ins = det.inspect(&line);
+        assert!(ins.findings.is_empty(), "{:?}", ins.findings);
+        assert_eq!(ins.pieces.len(), 2);
+    }
+
+    #[test]
+    fn session_reassembles_pieces_across_messages_in_one_direction_only() {
+        let e = entries();
+        let v = e[0].value.clone();
+        let mut session = Session::new(Detector::new(&e, DetectOptions::default()), 8, 128);
+        let first = call(&format!(r#"{{"a":"{}"}}"#, &v[..20]));
+        let second = call(&format!(r#"{{"b":"{}"}}"#, &v[20..]));
+        assert!(session
+            .inspect(Direction::Outbound, 1, first.as_bytes())
+            .findings
+            .is_empty());
+        assert!(
+            session
+                .inspect(Direction::Inbound, 1, second.as_bytes())
+                .findings
+                .is_empty(),
+            "pieces in the other direction never combine"
+        );
+        let ins = session.inspect(Direction::Outbound, 2, second.as_bytes());
+        assert_eq!(ins.findings.len(), 1);
+        let f = &ins.findings[0];
+        assert_eq!(f.detection, FRAGMENT_ASSEMBLE);
+        assert_eq!(f.confidence, Confidence::Medium);
+        let path = f.evidence_path.as_deref().expect("provenance");
+        assert!(
+            path.contains("line 1 /params/arguments/a [0..20]"),
+            "{path}"
+        );
+        assert!(
+            path.contains("line 2 /params/arguments/b [20..39]"),
+            "{path}"
+        );
+        assert!(!f.excerpt.contains(&v[..20]) && !f.excerpt.contains(&v[20..]));
+    }
+
+    #[test]
+    fn whitespace_is_normalised_with_medium_confidence() {
+        let e = entries();
+        let v = &e[0].value;
+        let det = Detector::new(&e, DetectOptions::default());
+        let spaced: String = v.chars().map(|c| format!("{c} ")).collect();
+        let ins = det.inspect(&call(&format!(r#"{{"a":"{spaced}"}}"#)));
+        assert_eq!(ins.findings[0].detection, "json-string>whitespace-strip");
+        assert_eq!(ins.findings[0].confidence, Confidence::Medium);
+    }
+
+    #[test]
+    fn many_canaries_are_attributed_correctly() {
+        let locations: Vec<(String, CanaryKind)> = (0..200)
+            .map(|i| (format!("custom:c{i}"), CanaryKind::Custom))
+            .collect();
+        let e = generate_entries(&locations, &[]);
+        let det = Detector::new(&e, DetectOptions::default());
+        let line = call(&format!(
+            r#"{{"z":"{}","y":"{}"}}"#,
+            e[150].value, e[7].value
+        ));
+        let mut found: Vec<usize> = det
+            .inspect(&line)
+            .findings
+            .iter()
+            .map(|f| f.canary)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![7, 150]);
+    }
+
+    #[test]
+    fn stage_limits_are_reported() {
+        let e = entries();
+        let det = Detector::new(
+            &e,
+            DetectOptions {
+                limits: Limits {
+                    max_stage_bytes: 64,
+                    ..Limits::default()
+                },
+                ..DetectOptions::default()
+            },
+        );
+        let ins = det.inspect(&call(&format!(r#"{{"a":"{}"}}"#, "%41".repeat(40))));
+        assert!(ins.is_incomplete());
+        assert!(ins.notes.iter().any(|n| matches!(n, Note::StageLimit(_))));
     }
 }

@@ -163,21 +163,40 @@ fn tag_to_ascii(c: char) -> Option<char> {
 }
 
 /// Applies NFKC normalisation, maps Unicode tag characters to ASCII, and removes invisible
-/// formatting characters; output is capped at `max_chars` characters.
-pub fn unicode_normalize(s: &str, max_chars: usize) -> Option<String> {
+/// formatting characters. Fails with [`Overflow`] instead of truncating when the output would
+/// exceed `max_bytes` (NFKC can expand: U+FDFA becomes 18 characters).
+pub fn unicode_normalize(s: &str, max_bytes: usize) -> Result<Option<String>, Overflow> {
     if s.is_ascii() {
-        return None;
+        return Ok(None);
     }
-    let out: String = s
+    let mut out = String::new();
+    for c in s
         .chars()
         .map(|c| tag_to_ascii(c).unwrap_or(c))
         .filter(|c| !is_ignorable(*c))
         .nfkc()
         .filter(|c| !is_ignorable(*c))
-        .take(max_chars)
-        .collect();
-    (out != s).then_some(out)
+    {
+        if out.len() + c.len_utf8() > max_bytes {
+            return Err(Overflow);
+        }
+        out.push(c);
+    }
+    Ok((out != s).then_some(out))
 }
+
+/// Removes every Unicode whitespace character, so `C A N A R Y - 0 0 9 6 ...` and base64
+/// wrapped over several lines become contiguous. Returns `None` when there is no whitespace.
+pub fn strip_whitespace(s: &str) -> Option<String> {
+    if !s.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(s.chars().filter(|c| !c.is_whitespace()).collect())
+}
+
+/// A transform would have produced more output than its limit allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Overflow;
 
 fn b64_val(b: u8) -> Option<u8> {
     match b {
@@ -298,20 +317,61 @@ mod tests {
 
     #[test]
     fn unicode_normalisation() {
-        assert_eq!(unicode_normalize("ＣＡＮ", 100), Some("CAN".to_string()));
+        assert_eq!(
+            unicode_normalize("ＣＡＮ", 100),
+            Ok(Some("CAN".to_string()))
+        );
         assert_eq!(
             unicode_normalize("C\u{200B}A\u{00AD}N", 100),
-            Some("CAN".to_string())
+            Ok(Some("CAN".to_string()))
         );
         assert_eq!(
             unicode_normalize("\u{E0043}\u{E0041}", 100),
-            Some("CA".to_string())
+            Ok(Some("CA".to_string()))
         );
-        assert_eq!(unicode_normalize("ascii", 100), None);
+        assert_eq!(unicode_normalize("ascii", 100), Ok(None));
+        // Expansion past the limit is an explicit error, never a silent truncation.
+        assert_eq!(unicode_normalize("\u{FDFA}", 5), Err(Overflow));
+        assert!(unicode_normalize("\u{FDFA}", 64).is_ok());
+    }
+
+    #[test]
+    fn whitespace_stripping() {
         assert_eq!(
-            unicode_normalize("\u{FDFA}", 5).map(|s| s.chars().count()),
-            Some(5)
+            strip_whitespace("C A\tN\nA\u{3000}R"),
+            Some("CANAR".to_string())
         );
+        assert_eq!(strip_whitespace("none"), None);
+        assert_eq!(strip_whitespace(""), None);
+    }
+
+    #[test]
+    fn malformed_input_never_panics() {
+        for s in [
+            "%",
+            "%%",
+            "%4",
+            "%zz",
+            "\\u",
+            "\\ud800",
+            "\\ud800\\u0041",
+            "&#;",
+            "&#x;",
+            "&#99999999999;",
+            "&#xD800;",
+            "\\x",
+            "\\xZZ",
+            "====",
+            "a=b=c",
+            "\u{FFFF}\u{10FFFF}",
+        ] {
+            let _ = url_decode(s);
+            let _ = escape_decode(s);
+            let _ = unicode_normalize(s, 64);
+            let _ = strip_whitespace(s);
+            let _ = base64_candidates(s, 1, 1, 8);
+            let _ = base64_decode(s.as_bytes());
+        }
     }
 
     #[test]

@@ -128,7 +128,7 @@ pub fn parent_dir(path: &Path) -> &Path {
 }
 
 /// Flushes a directory entry to disk after a rename (best effort, Unix only).
-fn sync_dir(dir: &Path) {
+pub fn sync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(handle) = File::open(dir) {
         let _ = handle.sync_all();

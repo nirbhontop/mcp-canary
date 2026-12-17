@@ -4,18 +4,36 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::Path;
 
+use crate::text::display_safe;
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset};
 use serde_json::json;
 
-use crate::events::{verify_log, Classification, Event, EventKind, VerifyReport, MAX_RECORD_BYTES};
+use crate::events::{
+    segment_paths, verify_log, Classification, Event, EventKind, VerifyReport, MAX_RECORD_BYTES,
+};
 use crate::manifest::{events_path_for, Manifest};
 
 /// Message printed when there are no events to show.
 pub const NO_EVENTS: &str = "No canary events recorded.";
 
-/// Loads events from a JSONL file, warning on stderr about bad lines; `None` if it is missing.
+/// Loads the events of every segment of the log whose active file is `path` (oldest first),
+/// warning on stderr about bad lines; `None` if the log does not exist.
 pub fn load_events(path: &Path) -> Result<Option<Vec<Event>>> {
+    let files = segment_paths(path)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let mut events = Vec::new();
+    for file in &files {
+        if let Some(mut more) = load_file(file)? {
+            events.append(&mut more);
+        }
+    }
+    Ok(Some(events))
+}
+
+fn load_file(path: &Path) -> Result<Option<Vec<Event>>> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -80,7 +98,10 @@ pub fn sort_newest_first(events: &mut [Event]) {
     events.sort_by_key(|event| std::cmp::Reverse(parsed(event)));
 }
 
-/// Writes detection events as an aligned text table.
+/// Widest table cell, in characters; longer text is cut with `...`.
+const MAX_CELL_CHARS: usize = 48;
+
+/// Prints events as an aligned table; every cell is escaped and length-capped for display.
 pub fn write_table<W: Write>(events: &[Event], out: &mut W) -> Result<()> {
     let headers = [
         "TIMESTAMP",
@@ -122,6 +143,8 @@ pub fn write_table<W: Write>(events: &[Event], out: &mut W) -> Result<()> {
                 e.tool.clone().unwrap_or_else(dash),
             ]
         })
+        // Event files can be edited by anyone: never print their text raw to a terminal.
+        .map(|row: [String; 9]| row.map(|cell| display_safe(&cell, MAX_CELL_CHARS)))
         .collect();
     let mut widths = headers.map(str::len);
     for row in &rows {
@@ -181,7 +204,7 @@ pub fn write_status<W: Write>(manifest_path: &Path, as_json: bool, out: &mut W) 
     });
     let exposures = count(&|e| e.classification == Some(Classification::Exposure));
     let obs = count(&|e| e.kind == EventKind::ObservationError);
-    let chain = if events_path.exists() {
+    let chain = if !segment_paths(&events_path)?.is_empty() {
         Some(verify_log(&events_path, None)?)
     } else {
         None
@@ -237,30 +260,54 @@ pub fn write_status<W: Write>(manifest_path: &Path, as_json: bool, out: &mut W) 
 }
 
 /// Prints the result of verifying the events log.
+///
+/// `checkpoints` is `(checkpoints read, signatures verified)` when a checkpoint file was used.
 pub fn write_verify<W: Write>(
     report: &VerifyReport,
     path: &Path,
+    checkpoints: Option<(usize, usize)>,
     as_json: bool,
     out: &mut W,
 ) -> Result<()> {
     if as_json {
-        serde_json::to_writer_pretty(&mut *out, report).context("cannot write result")?;
+        let mut doc = serde_json::to_value(report).context("cannot encode result")?;
+        if let Some((read, signed)) = checkpoints {
+            doc["checkpoints"] = json!({ "read": read, "signature_verified": signed });
+        }
+        serde_json::to_writer_pretty(&mut *out, &doc).context("cannot write result")?;
         writeln!(out).context("cannot write result")?;
         return Ok(());
     }
     let head = report.head.as_deref().unwrap_or("(empty chain)");
+    let files = report.files.len();
     match &report.failure {
-        None => writeln!(
-            out,
-            "OK: {} records in {}, hash chain intact.\nhead: {head}\nStore the head hash somewhere safe and pass it to --expect-head later to detect truncation or rewrites.",
-            report.records,
-            path.display()
-        ),
+        None => {
+            writeln!(
+                out,
+                "OK: {} records in {} ({} file{}), hash chain intact.\nhead: record {} {head}",
+                report.records,
+                path.display(),
+                files,
+                if files == 1 { "" } else { "s" },
+                report.head_seq
+            )?;
+            match checkpoints {
+                Some((read, signed)) => writeln!(
+                    out,
+                    "checkpoints: {read} matched ({signed} with a verified signature). Records after the last checkpoint are covered by the hash chain only.",
+                ),
+                None => writeln!(
+                    out,
+                    "No trusted reference was checked: truncation or a rewrite of the whole chain is not detectable without one. Record the head with `canary checkpoint` (or keep the hash above) somewhere the monitored host cannot write.",
+                ),
+            }
+        }
         Some(failure) => writeln!(
             out,
-            "FAIL: {}: {failure}\n{} records verified before the failure; last good hash: {head}",
-            path.display(),
-            report.records
+            "FAIL: {}: {failure}\n{} records verified before the failure; last good record {} {head}",
+            report.failed_file.as_deref().unwrap_or(&path.display().to_string()),
+            report.records,
+            report.head_seq
         ),
     }
     .context("cannot write result")

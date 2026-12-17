@@ -49,6 +49,8 @@ pub struct MessageInfo {
     pub id: Option<String>,
     /// Tool name for `tools/call` requests and their responses.
     pub tool: Option<String>,
+    /// For `notifications/cancelled`: the ID of the cancelled request, rendered as JSON.
+    pub cancelled_id: Option<String>,
 }
 
 impl MessageInfo {
@@ -59,6 +61,7 @@ impl MessageInfo {
             method: None,
             id: None,
             tool: None,
+            cancelled_id: None,
         }
     }
 }
@@ -99,22 +102,44 @@ pub fn classify(value: &Value) -> MessageInfo {
             .map(str::to_owned),
         _ => None,
     };
+    let cancelled_id = match method.as_deref() {
+        Some("notifications/cancelled") => obj
+            .get("params")
+            .and_then(|p| p.get("requestId"))
+            .filter(|v| !v.is_null())
+            .map(Value::to_string),
+        _ => None,
+    };
     MessageInfo {
         kind,
         method,
         id,
         tool,
+        cancelled_id,
     }
 }
 
-/// Remembers recent requests so responses can be attributed to a method and tool.
+/// Remembers outstanding requests so responses can be attributed to a method and tool.
 ///
-/// Bounded: when more than `capacity` requests are outstanding, the oldest is forgotten.
+/// Requests are keyed by (direction, rendered ID): a client request `1` and a server
+/// request `1` (for example `sampling/createMessage`) are different requests. Memory is
+/// bounded: at most `capacity` requests are remembered and the oldest is forgotten first;
+/// answered and cancelled requests are removed, and the eviction queue is compacted so it
+/// never holds more than `2 * capacity` entries however long the session runs.
 #[derive(Debug)]
 pub struct RequestTracker {
     capacity: usize,
-    pending: HashMap<(Direction, String), (String, Option<String>)>,
-    order: VecDeque<(Direction, String)>,
+    next_generation: u64,
+    pending: HashMap<(Direction, String), Pending>,
+    order: VecDeque<((Direction, String), u64)>,
+    reused_ids: u64,
+}
+
+#[derive(Debug)]
+struct Pending {
+    generation: u64,
+    method: String,
+    tool: Option<String>,
 }
 
 impl RequestTracker {
@@ -122,39 +147,99 @@ impl RequestTracker {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            next_generation: 0,
             pending: HashMap::new(),
             order: VecDeque::new(),
+            reused_ids: 0,
         }
     }
 
+    /// Number of requests currently remembered.
+    pub fn outstanding(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Number of times a request reused the ID of a still-outstanding request.
+    pub fn reused_ids(&self) -> u64 {
+        self.reused_ids
+    }
+
     /// Records requests and fills in method and tool on responses, in place.
-    pub fn observe(&mut self, direction: Direction, info: &mut MessageInfo) {
+    ///
+    /// Returns `true` when a request reused the ID of a request that is still outstanding
+    /// in the same direction (the earlier request can then no longer be attributed).
+    pub fn observe(&mut self, direction: Direction, info: &mut MessageInfo) -> bool {
         match info.kind {
             MessageKind::Request => {
-                if let (Some(id), Some(method)) = (&info.id, &info.method) {
-                    let key = (direction, id.clone());
-                    if self.pending.len() >= self.capacity && !self.pending.contains_key(&key) {
-                        while let Some(old) = self.order.pop_front() {
-                            if self.pending.remove(&old).is_some() {
-                                break;
-                            }
-                        }
-                    }
-                    self.order.push_back(key.clone());
-                    self.pending
-                        .insert(key, (method.clone(), info.tool.clone()));
+                let (Some(id), Some(method)) = (&info.id, &info.method) else {
+                    return false;
+                };
+                let key = (direction, id.clone());
+                let generation = self.next_generation;
+                self.next_generation += 1;
+                let replaced = self
+                    .pending
+                    .insert(
+                        key.clone(),
+                        Pending {
+                            generation,
+                            method: method.clone(),
+                            tool: info.tool.clone(),
+                        },
+                    )
+                    .is_some();
+                if replaced {
+                    self.reused_ids += 1;
                 }
+                self.order.push_back((key, generation));
+                while self.pending.len() > self.capacity {
+                    let Some((old, old_generation)) = self.order.pop_front() else {
+                        break;
+                    };
+                    if self
+                        .pending
+                        .get(&old)
+                        .is_some_and(|p| p.generation == old_generation)
+                    {
+                        self.pending.remove(&old);
+                    }
+                }
+                self.compact();
+                replaced
             }
             MessageKind::Response | MessageKind::ErrorResponse => {
                 if let Some(id) = &info.id {
                     let key = (direction.opposite(), id.clone());
-                    if let Some((method, tool)) = self.pending.remove(&key) {
-                        info.method = Some(method);
-                        info.tool = tool;
+                    if let Some(p) = self.pending.remove(&key) {
+                        info.method = Some(p.method);
+                        info.tool = p.tool;
                     }
                 }
+                false
             }
-            _ => {}
+            MessageKind::Notification => {
+                // A cancelled request will never be answered: forget it. In MCP only the
+                // side that sent a request may cancel it, so the key uses this direction.
+                if info.method.as_deref() == Some("notifications/cancelled") {
+                    if let Some(id) = info.cancelled_id.as_ref() {
+                        self.pending.remove(&(direction, id.clone()));
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Drops queue entries whose request was answered, cancelled or replaced.
+    fn compact(&mut self) {
+        if self.order.len() > self.capacity.saturating_mul(2) {
+            let pending = &self.pending;
+            self.order.retain(|(key, generation)| {
+                pending
+                    .get(key)
+                    .is_some_and(|p| p.generation == *generation)
+            });
         }
     }
 }
@@ -163,6 +248,71 @@ impl RequestTracker {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn info(v: serde_json::Value) -> MessageInfo {
+        classify(&v)
+    }
+
+    #[test]
+    fn tracker_memory_stays_bounded_when_every_request_is_answered() {
+        let mut t = RequestTracker::new(8);
+        for i in 0..10_000 {
+            let mut req =
+                info(json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":"x"}}));
+            t.observe(Direction::Outbound, &mut req);
+            let mut resp = info(json!({"jsonrpc":"2.0","id":i,"result":{}}));
+            t.observe(Direction::Inbound, &mut resp);
+            assert_eq!(resp.tool.as_deref(), Some("x"));
+            assert!(
+                t.order.len() <= 16,
+                "eviction queue grew to {}",
+                t.order.len()
+            );
+        }
+        assert_eq!(t.outstanding(), 0);
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_and_handles_reused_and_cancelled_ids() {
+        let mut t = RequestTracker::new(2);
+        for (id, tool) in [(1, "a"), (2, "b"), (3, "c")] {
+            let mut req =
+                info(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool}}));
+            t.observe(Direction::Outbound, &mut req);
+        }
+        let mut old = info(json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        t.observe(Direction::Inbound, &mut old);
+        assert_eq!(old.method, None, "request 1 was evicted");
+
+        // Reusing an outstanding ID is reported and the newest request wins.
+        let mut dup =
+            info(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"d"}}));
+        assert!(t.observe(Direction::Outbound, &mut dup));
+        assert_eq!(t.reused_ids(), 1);
+        let mut resp = info(json!({"jsonrpc":"2.0","id":3,"result":{}}));
+        t.observe(Direction::Inbound, &mut resp);
+        assert_eq!(resp.tool.as_deref(), Some("d"));
+
+        // A cancelled request is forgotten.
+        let mut cancel = info(
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}),
+        );
+        t.observe(Direction::Outbound, &mut cancel);
+        assert_eq!(t.outstanding(), 0);
+
+        // Same ID in opposite directions are different requests.
+        let mut c =
+            info(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"client"}}));
+        t.observe(Direction::Outbound, &mut c);
+        let mut s = info(json!({"jsonrpc":"2.0","id":9,"method":"sampling/createMessage"}));
+        t.observe(Direction::Inbound, &mut s);
+        let mut answer_to_server = info(json!({"jsonrpc":"2.0","id":9,"result":{}}));
+        t.observe(Direction::Outbound, &mut answer_to_server);
+        assert_eq!(
+            answer_to_server.method.as_deref(),
+            Some("sampling/createMessage")
+        );
+    }
 
     #[test]
     fn classifies_message_shapes() {

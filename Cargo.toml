@@ -23,6 +23,8 @@ path = "src/main.rs"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+# Optional Ed25519-signed checkpoints (`canary keygen`, `canary checkpoint --sign-key`).
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
