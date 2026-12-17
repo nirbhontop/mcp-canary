@@ -105,5 +105,5 @@ CI job prints the full report into the job summary on every push.
 | 304-message session: direct / monitor observe / monitor block | 1.8 ms / 8.6 ms (7.7-162.8) / 10.5 ms |
 | peak resident set of the benchmark process | 36.4 MiB (VmHWM) |
 
-The Windows numbers above are several times slower mainly because of process creation and
-`fsync` cost on that laptop, not detector differences.
+Same code, different results: the gap reflects the machine and OS (CPU, process creation,
+`fsync` cost); it was not investigated further. Compare only numbers from one environment.
