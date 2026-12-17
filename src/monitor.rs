@@ -53,6 +53,8 @@ pub const QUEUE_CAPACITY: usize = 256;
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the server's remaining output is drained after it exits.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// How often the supervisor checks whether the server has exited.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// Most replies waiting for a server message boundary before the oldest is dropped.
 const MAX_QUEUED_REPLIES: usize = 1024;
 
@@ -670,7 +672,7 @@ fn supervise(
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     let mut killed = false;
     loop {
-        match ctl.recv_timeout(Duration::from_millis(50)) {
+        match ctl.recv_timeout(POLL_INTERVAL) {
             Ok(Control::ClientClosed) => {
                 client_closed_at = client_closed_at.or(Some(Instant::now()));
             }
@@ -691,7 +693,7 @@ fn supervise(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(50)),
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(POLL_INTERVAL),
         }
         if exited.is_none() {
             if let Some(status) = child.try_wait().context("cannot wait for the MCP server")? {

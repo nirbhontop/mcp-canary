@@ -31,12 +31,17 @@ In scope, for example:
 - a decoy tool that can be made to run commands, read or write files, or open connections;
 - path handling that writes outside the chosen directory, or through a symbolic link;
 - a modified, deleted or reordered events record that `verify-events` reports as intact;
-- a supported transformation (README, "Detection") that is not detected.
+- a supported transformation (README, "Detection pipeline") that is not detected;
+- an enforcing monitor forwarding a message it detected a canary in, or corrupting JSON-RPC
+  framing on either side;
+- a checkpoint signature that verifies after the checkpoint or the covered records changed;
+- a private key written anywhere other than the path given to `canary keygen`.
 
-Not vulnerabilities: the documented limits in the README's "Not detected" and "Threat model"
+Not vulnerabilities: the documented limits in the README's "Limitations" and "Threat model"
 sections. In particular, an attacker who can write the events log can forge a whole new
-chain; that is detected only with `verify-events --expect-head` and a head hash stored
-elsewhere. mcp-canary detects and records leaks; it does not block them.
+chain; that is detected only against a checkpoint (or `--expect-head`) stored elsewhere.
+Blocking (`--policy block|redact`) only stops messages the detector recognises; an
+unsupported encoding getting through is a documented limit, not a vulnerability.
 
 ## Safe handling
 

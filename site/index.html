@@ -64,11 +64,11 @@ MCP-CANARY</a>
 </div>
 
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;border-block:1px solid #bdbbb3;padding-block:15px;margin-top:24px">
-<div><strong class="stat">93</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">passing tests</span><span class="m11" style="display:block;color:#585852">61 unit / 32 integration and adversarial</span></div>
+<div><strong class="stat">157</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">passing tests</span><span class="m11" style="display:block;color:#585852">112 unit / 43 integration and corpus / 2 doc</span></div>
 <div><strong class="stat">0</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">network calls</span><span class="m11" style="display:block;color:#585852">offline, no telemetry</span></div>
-<div><strong class="stat">37 / 37</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">supported attacks detected</span><span class="m11" style="display:block;color:#585852">0 false positives on 49 clean cases</span></div>
+<div><strong class="stat">54 / 68</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">corpus attacks detected</span><span class="m11" style="display:block;color:#585852">14 documented misses; 0 false positives on 52 clean cases</span></div>
 </div>
-<p class="note" style="margin:10px 0 0">Detection is deterministic substring matching over bounded decoded views (JSON, URL, base64, escapes, Unicode normalization, fragments within one message). No model, no semantic or paraphrase detection: a match means a planted value left through a monitored channel. <a href="https://github.com/nirbhontop/mcp-canary#detection" style="text-decoration:underline;text-underline-offset:3px">Read what it misses</a>.</p>
+<p class="note" style="margin:10px 0 0">Detection is deterministic substring matching over bounded decoded views (JSON, URL, base64, escapes, Unicode normalization, whitespace, fragments within a message and across recent messages). No model, no semantic or paraphrase detection: a match means a planted value left through a monitored channel. <a href="https://github.com/nirbhontop/mcp-canary#detection" style="text-decoration:underline;text-underline-offset:3px">Read what it misses</a>.</p>
 
 <div style="margin-top:25px;display:grid;gap:9px">
 <div class="m11" style="display:flex;justify-content:space-between;gap:12px"><span>Agent traffic</span><span>Canary events</span></div>
@@ -82,7 +82,7 @@ MCP-CANARY</a>
 
 <section class="sec" id="inspector"><div class="w">
 <div style="margin-bottom:28px"><h2 class="h2">What gets caught.</h2></div>
-<div class="m11" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 20px;padding-bottom:16px;border-bottom:1px solid #bdbbb3"><span>Traffic inspector</span><span style="color:#585852">Real output from canary 0.2.0</span></div>
+<div class="m11" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 20px;padding-bottom:16px;border-bottom:1px solid #bdbbb3"><span>Traffic inspector</span><span style="color:#585852">Real output from canary 0.3.0 (hashes shortened)</span></div>
 <div class="tabs" role="tablist" aria-label="Case to inspect" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:18px;border:1px solid #bdbbb3;padding:4px;width:fit-content;max-width:100%">
 <sc-for list="{{rules}}" as="r">
 <button role="tab" aria-selected="{{ r.on }}" onClick="{{ r.pick }}" style="padding:12px;font:400 12px/1.4 'IBM Plex Mono',monospace;background:{{r.bg}};color:{{r.fg}}">{{r.name}}</button>
@@ -136,7 +136,7 @@ MCP-CANARY</a>
 </div>
 <div style="flex:0 1 200px"><strong style="display:block;font:800 clamp(24px,3vw,36px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em">{{gate.stat}}</strong><span class="m11" style="display:block;margin-top:8px;color:#585852">{{gate.statLabel}}</span></div>
 </div>
-<p class="note" style="margin:12px 0 0">These steps describe the CLI as of v0.2.0. Run the demo below to see all three end to end.</p>
+<p class="note" style="margin:12px 0 0">These steps describe the CLI as of v0.3.0. Run the demo below to see all three end to end.</p>
 </div></section>
 
 <section id="pipeline" style="border-top:1px solid #bdbbb3;padding-block:clamp(55px,7vw,100px)">
@@ -151,7 +151,8 @@ method, id, tool name
 response &#8594; its request</pre><p style="margin:25px 0 0;font-size:14px">JSON-RPC structure is classified and responses are matched to their requests, so a canary in a result is attributed to the tools/call that produced it. Malformed lines are still searched and recorded as observation errors.</p></li>
 <li class="card"><div class="m11">03</div><h3 class="h3" style="margin:32px 24px 24px 0">Decode in layers</h3><pre>json-string &gt; url-decode
 &gt; base64 &gt; escape-decode
-unicode-normalize, fragment-join</pre><p style="margin:25px 0 0;font-size:14px">Every string value and key is searched raw and through up to 3 nested decodings, under hard per-message work limits. Hitting a limit is recorded, never reported as clean.</p></li>
+unicode-normalize, whitespace-strip
+fragment-join, fragment-assemble</pre><p style="margin:25px 0 0;font-size:14px">Every string value and key is searched raw and through up to 3 nested decodings, under hard per-message work limits. Related fields are joined; verified pieces are reassembled across the last 32 messages. Hitting a limit is recorded, never reported as clean.</p></li>
 <li class="card"><div class="m11">04</div><h3 class="h3" style="margin:32px 24px 24px 0">Record, chained</h3><pre>seq, prev_hash, sha-256 hash
 excerpt &#8804; 80 chars, masked
 lock + fsync + torn-write recovery</pre><p style="margin:25px 0 0;font-size:14px">Each event links to the previous one. canary verify-events recomputes the chain and names the first edited, deleted or reordered record.</p></li>
@@ -185,9 +186,9 @@ lock + fsync + torn-write recovery</pre><p style="margin:25px 0 0;font-size:14px
 <div><div class="m11" style="display:flex;justify-content:space-between"><span>3 / verify-events: the evidence log was modified or damaged</span><span>tampered</span></div><div style="height:14px;background:#d9d7cf;margin-top:6px"><div style="width:100%;height:100%;background:#141414"></div></div></div>
 </div></div>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;border-block:1px solid #bdbbb3;padding-block:15px;margin-top:18px">
-<div><strong class="stat">Detects</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">it does not block; pair with q-sentinel to block</span></div>
+<div><strong class="stat">Detects</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">blocking and redaction are opt-in and only stop what it recognises</span></div>
 <div><strong class="stat">stdio</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">HTTP/SSE MCP transports are not monitored</span></div>
-<div><strong class="stat">Evident</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">tamper-evident, not tamper-proof: store the head hash elsewhere</span></div>
+<div><strong class="stat">Evident</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">tamper-evident, not tamper-proof: keep a (signed) checkpoint elsewhere</span></div>
 </div>
 <p class="note" style="margin:14px 0">mcp-canary only sees traffic you route through it. Canary values have a recognizable CANARY- shape, so an attacker who knows it is in use can avoid them: canaries catch careless or automated exfiltration. Keep .canary/ out of public repos.</p>
 <div class="m11" style="margin-bottom:8px">Reproduce</div>
@@ -202,7 +203,7 @@ sh examples/demo.sh        # or: powershell -File examples/demo.ps1</pre>
 <div class="arch"><div class="m11">server.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Real decoy server</h3><p style="margin:0;font-size:14px">JSON-RPC 2.0 MCP server: initialize, tools, resources, proper error codes. Four simulated tools that return fixed fake text and never touch files, commands or the network.</p></div>
 <div class="arch"><div class="m11">monitor.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Transparent proxy</h3><p style="margin:0;font-size:14px">Bidirectional stdio pump with bounded framing and backpressure. Fails open, propagates the server exit code, and stops cleanly when either side goes away.</p></div>
 <div class="arch"><div class="m11">detect/</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Layered detector</h3><p style="margin:0;font-size:14px">Deterministic decoding layers with JSON-pointer attribution, confidence levels and per-message work budgets. No model, no heuristics.</p></div>
-<div class="arch"><div class="m11">events.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Hash-chained evidence</h3><p style="margin:0;font-size:14px">SHA-256 over a documented canonical form, exclusive locking, fsync, torn-write recovery, and verification that names the first failure.</p></div>
+<div class="arch"><div class="m11">events/ + checkpoint.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Hash-chained evidence</h3><p style="margin:0;font-size:14px">SHA-256 over an explicit canonical encoding, a lock file, fsync, torn-write recovery, rotation, startup verification with quarantine, and Ed25519-signed checkpoints.</p></div>
 <div class="arch"><div class="m11">fsutil.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Safe file writes</h3><p style="margin:0;font-size:14px">Atomic temp-file-and-rename writes, 0600/0700 permissions on Unix, symlink refusal, and no partial init on failure.</p></div>
 <div class="arch"><div class="m11">canary.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Unguessable values</h3><p style="margin:0;font-size:14px">IDs are cnry_ plus 12 base32 characters, values CANARY- plus 32 hex characters, from the OS random generator.</p></div>
 </div>
@@ -211,30 +212,30 @@ sh examples/demo.sh        # or: powershell -File examples/demo.ps1</pre>
 <section class="sec"><div class="w" style="display:flex;flex-wrap:wrap;gap:30px 60px;align-items:flex-start">
 <div style="flex:1 1 300px"><h2 class="h2">Verification.</h2></div>
 <div style="flex:1 1 380px">
-<div style="border-block:1px solid #bdbbb3;padding-block:15px"><strong class="stat">93 / 93</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">tests passing / 0 failed</span></div>
-<p style="margin:16px 0 0;font-size:14px">61 unit tests cover every module, including hash-chain tampering, concurrent appends and torn writes. A 98-case adversarial corpus, generated by an independent script, checks that every supported transformation is detected, every documented unsupported one is missed, and clean traffic stays quiet. End-to-end tests drive the real binary: the decoy handshake, the monitor wrapping it byte for byte, fragmented writes and exit codes. CI runs them on Linux and Windows with both demos, an MSRV check and a Docker build.</p>
-<p class="note" style="margin:12px 0 0">mcp-canary detects and records; it does not block. It cannot see traffic that never reaches it, and it misses a canary split across messages or transformed in ways it does not decode.</p>
+<div style="border-block:1px solid #bdbbb3;padding-block:15px"><strong class="stat">157 / 157</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">tests passing / 0 failed</span></div>
+<p style="margin:16px 0 0;font-size:14px">112 unit tests cover every module, including re-encoded and reordered records, truncation against checkpoints, forged signatures, concurrent appends with rotation and torn writes. A 117-case adversarial corpus, generated by an independent script, checks that every supported transformation is detected, every documented unsupported one is missed, and clean traffic stays quiet. End-to-end tests drive the real binary: the decoy handshake, the monitor wrapping it byte for byte, blocking and redaction, shutdown timeouts and exit codes. CI runs them on Linux and Windows in debug and release, with both demos, an MSRV check, cargo audit, a reproducible-build check and a Docker build.</p>
+<p class="note" style="margin:12px 0 0">Blocking is opt-in and is not prevention: it cannot see traffic that never reaches it, and it misses a canary split into tiny pieces, spread too far apart, or transformed in ways it does not decode.</p>
 </div></div></section>
 
 <section class="sec" id="bench"><div class="w">
 <div style="margin-bottom:28px"><h2 class="h2">Measured, not claimed.</h2></div>
 <div style="border:1px solid #bdbbb3;padding:clamp(18px,3vw,30px);overflow-x:auto">
-<div class="m11" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:16px"><span>cargo run --release --example bench</span><span>one run, Windows 11 x86_64 laptop, 20,000 clean messages</span></div>
+<div class="m11" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-bottom:16px"><span>cargo run --release --example bench</span><span>median of 5 runs, Windows 11, i7-13650HX laptop, 20,000 clean messages</span></div>
 <table style="width:100%;min-width:520px;border-collapse:collapse">
-<thead><tr class="m11" style="text-align:left;color:#585852"><th style="padding:10px 0;font-weight:400">Mode</th><th style="font-weight:400">Throughput</th><th style="font-weight:400">p50 / p99 per message</th><th style="font-weight:400">Attacks detected</th></tr></thead>
+<thead><tr class="m11" style="text-align:left;color:#585852"><th style="padding:10px 0;font-weight:400">Mode</th><th style="font-weight:400">Throughput</th><th style="font-weight:400">p50 / p99 per message</th><th style="font-weight:400">Corpus attacks detected</th></tr></thead>
 <tbody style="font:400 13px/1.6 'IBM Plex Mono',monospace">
-<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">exact only</td><td>65.8 MiB/s</td><td>9.5 &#181;s / 31.3 &#181;s</td><td>16 / 37</td></tr>
-<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">full layered (default)</td><td>5.4 MiB/s</td><td>38.7 &#181;s / 970.5 &#181;s</td><td><strong>37 / 37</strong></td></tr>
-<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">layered + case-insensitive</td><td>3.6 MiB/s</td><td>76.9 &#181;s / 1.4 ms</td><td>37 / 37</td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">exact only</td><td>70.0 MiB/s</td><td>8.8 &#181;s / 34.6 &#181;s</td><td>19 / 68</td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">full layered (default)</td><td>4.1 MiB/s</td><td>59.4 &#181;s / 1.3 ms</td><td><strong>54 / 68</strong></td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">layered + case-insensitive</td><td>5.5 MiB/s</td><td>42.0 &#181;s / 951 &#181;s</td><td>not run separately</td></tr>
 </tbody></table>
 </div>
-<p class="note" style="margin:12px 0 0">0 false positives on 20,000 synthetic clean messages and 49 clean or near-miss corpus cases. Appending one event with fsync took 12.7 ms on average; startup 17 ms. Numbers depend on hardware; the CI Linux job publishes its own run, including peak memory.</p>
+<p class="note" style="margin:12px 0 0">0 false positives on 20,000 synthetic clean messages and 52 clean or near-miss corpus cases. The 14 missed attacks are documented unsupported transformations. The corpus is self-authored, so these are coverage numbers, not real-world detection rates. Appending one event with fsync took about 11 ms; a 304-message session takes 49 ms through the monitor vs 20 ms directly. Runs vary by up to 1.5x; the CI Linux job publishes its own run, including peak memory. <a href="https://github.com/nirbhontop/mcp-canary/blob/main/docs/BENCHMARKS.md" style="text-decoration:underline;text-underline-offset:3px">Full results</a>.</p>
 </div></div></section>
 
 <section class="sec" id="start"><div class="w">
 <div style="margin-bottom:28px"><h2 class="h2">Get started locally.</h2></div>
 <div style="display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between;align-items:center;padding:clamp(18px,3vw,30px);border:1px solid #bdbbb3;background:#eeece6">
-<div><h3 style="margin:0;font:800 clamp(22px,2.6vw,34px)/1.15 'Manrope',Arial,sans-serif;letter-spacing:-.045em">mcp-canary v0.2.0</h3><p style="margin:8px 0 0;font-size:14px">Build from source with Rust 1.89 or newer, or use a release binary for Linux, macOS and Windows.</p></div>
+<div><h3 style="margin:0;font:800 clamp(22px,2.6vw,34px)/1.15 'Manrope',Arial,sans-serif;letter-spacing:-.045em">mcp-canary v0.3.0</h3><p style="margin:8px 0 0;font-size:14px">Build from source with Rust 1.89 or newer, or use a release binary for Linux, macOS and Windows.</p></div>
 <div style="display:flex;flex-wrap:wrap;gap:16px 24px;align-items:center"><a class="btn" href="https://github.com/nirbhontop/mcp-canary/releases">Releases <span aria-hidden="true">&#8599;</span></a><a class="tl" href="https://github.com/nirbhontop/mcp-canary#readme">Read the README</a></div>
 </div>
 <h3 style="margin:34px 0 0;font:800 22px/1.2 'Manrope',Arial,sans-serif;letter-spacing:-.03em">Choose a command</h3>
@@ -275,17 +276,17 @@ class Component {
         steps: ['canary and location', 'detection chain and confidence', 'method, tool, evidence_path'],
         code: '{"seq":2,"kind":"detection",\n "canary_id":"cnry_pzcmfhpzjwzr",\n "location":"tool-response:deployment_credentials",\n "detection":"json-string>base64","confidence":"high",\n "classification":"leak","direction":"outbound",\n "method":"tools/call","request_id":"4",\n "tool":"internal_billing_lookup",\n "evidence_path":"/params/arguments/account_id",\n "excerpt":"token=CANARY-****",\n "prev_hash":"a805770d…","hash":"ab0395ee…"}', stat: '80 chars', statLabel: 'maximum masked excerpt' },
       { name: 'Clean', tag: 'no match', title: 'Normal traffic stays quiet.',
-        body: 'initialize, tools/list, ordinary tool calls and their responses contain no canary, so nothing is recorded. 20,000 synthetic clean messages and 49 clean or near-miss corpus cases produced zero findings.',
+        body: 'initialize, tools/list, ordinary tool calls and their responses contain no canary, so nothing is recorded. 20,000 synthetic clean messages and 52 clean or near-miss corpus cases produced zero findings.',
         steps: ['Read every message', 'Search every view of every string', 'Exit 0 with a one-line summary'],
         code: '$ canary scan --log clean.jsonl --direction outbound\nscanned 5 messages; leaks: 0, exposures: 0,\n  observation errors: 0 (log: .canary/events.jsonl)\n→ exit 0', stat: 'exit 0', statLabel: 'finished, nothing leaked' },
       { name: 'Tamper', tag: 'canary verify-events', title: 'Edits to the evidence show.',
-        body: 'Each record stores the hash of the one before it. Change one field of one record and verification fails at that line. A full rewrite with recomputed hashes is caught only by --expect-head with a head hash stored elsewhere.',
+        body: 'Each record stores the hash of the one before it. Change one field of one record and verification fails at that line. Truncation or a full rewrite with recomputed hashes is caught only against a checkpoint kept elsewhere, optionally signed with Ed25519.',
         steps: ['Recompute each record hash', 'Check seq and prev_hash links', 'Report the first failure, exit 3'],
-        code: '$ canary verify-events\nOK: 2 records in .canary/events.jsonl, hash chain intact.\nhead: ab0395eea5a10659…\n\n# edit "line_no" in record 1, then:\n$ canary verify-events\nFAIL: .canary/events.jsonl: line 1: hash mismatch\n  (record was modified)\n→ exit 3', stat: 'exit 3', statLabel: 'evidence log failed verification' },
+        code: '$ canary verify-events\nOK: 2 records in .canary/events.jsonl (1 file),\n  hash chain intact.\nhead: record 2 ab0395eea5a10659…\n\n# edit "line_no" in record 1, then:\n$ canary verify-events\nFAIL: .canary/events.jsonl: line 1: hash mismatch\n  (record was modified)\n→ exit 3', stat: 'exit 3', statLabel: 'evidence log failed verification' },
       { name: 'Limits', tag: 'documented misses', title: 'What it will not catch.',
-        body: 'A canary split across two messages, reversed, hex-encoded, ROT13, gzipped, spaced out, truncated, written with homoglyphs or paraphrased is not detected. Each of these is a test case, so the list cannot silently drift from the code.',
+        body: 'A canary reversed, hex-encoded, ROT13, base32, gzipped, truncated, written with homoglyphs, paraphrased, nested in 4 encodings, split into pieces under 8 characters, or split further apart than the fragment window is not detected. Each of these is a test case, so the list cannot silently drift from the code.',
         steps: ['14 unsupported cases in the corpus', 'each must be missed', 'detecting one means updating the docs'],
-        code: 'unsupported transformations detected: 0 / 14\nsplit-across-messages   missed\nreversed                missed\nhex-encoded             missed\nbase32 / rot13 / gzip   missed\nhomoglyph / paraphrase  missed', stat: '0 / 14', statLabel: 'unsupported cases detected (by design)' }
+        code: 'unsupported transformations detected: 0 / 14\nsplit-tiny-pieces       missed\nsplit-beyond-window     missed\nreversed                missed\nhex-encoded             missed\nbase32 / rot13 / gzip   missed\nhomoglyph / paraphrase  missed', stat: '0 / 14', statLabel: 'unsupported cases detected (by design)' }
     ];
     const gs = [
       { name: 'Plant', blurb: 'canary init plants env canaries and wires the decoy MCP server into your client config.',
@@ -293,7 +294,7 @@ class Component {
         title: 'Bait that costs nothing to rotate.', body: 'init writes a validated manifest, a decoy .env.canary and an MCP config that starts canary serve. It refuses to overwrite without --force, never writes through a symlink, and writes the manifest last so an interrupted init leaves nothing half-planted.', stat: '13', statLabel: 'canaries by default (3 env + 10 decoy)' },
       { name: 'Watch', blurb: 'canary monitor wraps each stdio MCP server and inspects both directions of traffic.',
         checks: [['Bytes', 'Forwarded unchanged'], ['Messages', 'Decoded in layers'], ['Memory', 'Bounded']],
-        title: 'A proxy the agent never notices.', body: 'The monitor copies bytes straight through and analyzes a copy of each message. Outbound canaries are leaks; inbound ones are exposures. If recording fails it keeps forwarding and says so on stderr.', stat: '0', statLabel: 'network calls made' },
+        title: 'A proxy the agent never notices.', body: 'The monitor copies bytes straight through and analyzes a copy of each message. Outbound canaries are leaks; inbound ones are exposures. If recording fails it keeps inspecting and alerting, and says so on stderr. Opt in to --policy block or redact to stop outbound leaks it recognises.', stat: '0', statLabel: 'network calls made' },
       { name: 'Prove', blurb: 'Every detection lands in a hash-chained log that verify-events can check later.',
         checks: [['Event', 'Chained'], ['Value', 'Masked'], ['Exit code', '2 leak / 3 tamper']],
         title: 'Evidence you can check.', body: 'Leak alerts go to stderr, events to .canary/events.jsonl. scan exits 2 on a leak for CI, and verify-events exits 3 if anyone edited, deleted or reordered a record.', stat: 'exit 2', statLabel: 'leak seen (scan)' }
@@ -303,7 +304,7 @@ class Component {
       ['init', 'canary init\n# writes .canary/manifest.json, .env.canary\n# and mcp-canary-decoy.json (starts canary serve)\n\n# merge the internal-ops-tools entry into your MCP config'],
       ['monitor', '# in your MCP client config, wrap a server:\n"command": "canary",\n"args": ["monitor", "--manifest", "/abs/.canary/manifest.json", "--",\n         "npx", "-y", "@modelcontextprotocol/server-filesystem", "/abs/dir"]'],
       ['scan', 'canary scan --log mcp-traffic.jsonl --direction outbound\n# exit 0 = clean, 2 = leak, 1 = error\n\ncanary scan --case-insensitive < mcp-traffic.jsonl'],
-      ['verify', 'canary verify-events\n# prints the head hash: store it somewhere safe\n\ncanary verify-events --expect-head <hash>\n# exit 0 = intact, 3 = tampered'],
+      ['verify', 'canary verify-events\n# prints the head hash: store it somewhere safe\n\ncanary checkpoint --sign-key ~/keys/canary.key --out /mnt/audit/cp.jsonl\ncanary verify-events --checkpoints /mnt/audit/cp.jsonl \\\n  --public-key ~/keys/canary.key.pub --require-signed\n# exit 0 = intact, 3 = tampered or truncated'],
       ['report', 'canary report            # leaks and exposures, newest first\ncanary report --all --json\ncanary status            # counts and chain status'],
       ['docker', 'docker build -t mcp-canary .\ndocker run --rm -v "$PWD:/work" mcp-canary init\ndocker run --rm -i -v "$PWD:/work" mcp-canary scan < mcp-traffic.jsonl']
     ];

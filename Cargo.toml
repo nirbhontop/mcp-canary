@@ -1,6 +1,6 @@
 [package]
 name = "mcp-canary"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Canary tokens for AI agents: an MCP decoy server, a bidirectional stdio observer and a hash-chained evidence log for detecting prompt-injection data leaks."

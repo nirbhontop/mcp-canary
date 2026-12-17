@@ -4,6 +4,56 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-17
+
+Detection architecture, evidence integrity and optional enforcement. An internal audit of
+0.2.0 found 18 issues; all are fixed (details in docs/AUDIT.md).
+
+### Added
+
+- Optional enforcement in `canary monitor`: `--policy block|redact` for client-to-server
+  messages, `--on-error open|closed`, JSON-RPC error `-32051` for blocked requests, replies
+  written only at server message boundaries. Events record `action` and `policy`.
+- Fragment reassembly: verified canary pieces are reassembled regardless of order within a
+  message and across the last `--fragment-window` messages (default 32) of one direction,
+  with per-piece provenance (`fragment-assemble`, medium confidence).
+- `whitespace-strip` stage (spaced characters, line-wrapped base64).
+- Checkpoints: `canary checkpoint`, optional Ed25519 signatures (`canary keygen`,
+  `--sign-key`), `verify-events --checkpoints/--public-key/--require-signed`. Truncation and
+  rewrites are detected relative to a checkpoint.
+- Log rotation into numbered segments (`canary rotate`, automatic at 64 MiB) with one chain
+  across segments; `report`, `status` and `verify-events` read all segments.
+- Startup verification of the active log; a failing file is quarantined
+  (`events.broken-*.jsonl`) and recorded, never deleted or extended.
+- `--shutdown-timeout` for servers that ignore stdin close.
+- Benchmarks: environment metadata, repeated runs (median and range), p95, confusion-matrix
+  metrics, end-to-end monitor timing, `MCP_CANARY_BENCH_EXE`. docs/BENCHMARKS.md.
+- docs/EVIDENCE.md (format and verification algorithm), docs/TESTING.md, docs/AUDIT.md,
+  docs/STREAMABLE_HTTP.md (why HTTP is not supported yet).
+- CI: release-mode tests, doc tests, `cargo audit`, a reproducible-build check.
+
+### Changed
+
+- Detection uses a single-pass multi-canary matcher; every JSON string is searched before the
+  decoding budget applies; transforms report size-limit errors as incomplete inspection.
+- `fragment-join` only joins related strings (siblings or a shared schema path).
+- Record format version 3 (adds optional `action`, `policy`); version 2 records still verify.
+  Records are written with an explicit canonical JSON writer and must be canonical on disk.
+- Writers lock a separate `.events.jsonl.lock` file.
+- Recording failures no longer stop inspection and alerting in the monitor.
+- `--max-message-bytes` must be between 1024 and 67108864.
+- Traffic-derived fields (keys, tool names, methods, IDs) are masked and bounded in the log,
+  and escaped when printed to a terminal.
+- New dependency: `ed25519-dalek` 3 (default features off; `fast`, `zeroize`).
+
+### Fixed
+
+- Unbounded growth of request-correlation state; reused request IDs.
+- Canary values written to the log when used as object keys or tool names.
+- Terminal escape injection through `report` and monitor alerts.
+- Silent truncation in Unicode normalisation.
+- Manifest size check race.
+
 ## [0.2.0] - 2026-12-17
 
 A security engineering overhaul. Detection, monitoring and evidence handling were rebuilt;
