@@ -114,3 +114,5 @@ try {
     Pop-Location
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
 }
+# Step 9 leaves $LASTEXITCODE at 3 on purpose; the demo itself succeeded.
+exit 0
