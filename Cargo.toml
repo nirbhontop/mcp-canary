@@ -1,0 +1,37 @@
+[package]
+name = "mcp-canary"
+version = "0.1.0"
+edition = "2021"
+description = "Canary tokens for AI agents: detect prompt-injection data leaks in MCP JSON-RPC traffic."
+license = "MIT"
+repository = "https://github.com/nirbhontop/mcp-canary"
+readme = "README.md"
+keywords = ["mcp", "security", "prompt-injection", "canary", "ai-agents"]
+categories = ["command-line-utilities", "development-tools"]
+autoexamples = false
+
+[lib]
+name = "mcp_canary"
+path = "src/lib.rs"
+
+[[bin]]
+name = "canary"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

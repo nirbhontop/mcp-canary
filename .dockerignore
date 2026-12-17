@@ -1,0 +1,8 @@
+target/
+.git/
+.github/
+.canary/
+.env.canary
+*.log
+examples/
+tests/
