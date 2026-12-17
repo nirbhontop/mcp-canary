@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcp-canary: canary tokens for AI agents</title>
+<meta name="description" content="Canary tokens for AI agents: plant fake secrets, scan MCP JSON-RPC traffic, and find out when a prompt injection tries to leak them.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@900&family=IBM+Plex+Mono:wght@400;500;700&family=Manrope:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#e5e3dc}
+a{color:inherit;text-decoration:none}
+button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer}
+.nav a{padding:8px 0;color:#585852}.nav a:hover{color:#141414;text-decoration:underline;text-underline-offset:5px}
+.btn{display:inline-flex;align-items:center;justify-content:space-between;gap:16px;min-height:44px;padding:11px 16px;background:#141414;color:#fff;font:400 12px/1.4 'IBM Plex Mono',monospace}
+.btn:hover{background:#585852}
+.tl{display:inline-flex;align-items:center;min-height:38px;padding:6px 0;border-bottom:1px solid #bdbbb3;font:400 12px/1.4 'IBM Plex Mono',monospace}
+.tl:hover{border-color:#141414}
+.tabs button:hover{text-decoration:underline;text-underline-offset:4px}
+button:focus-visible,a:focus-visible{outline:2px solid #141414;outline-offset:2px}
+pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.sec{padding:clamp(55px,7vw,100px) clamp(20px,5vw,80px);border-top:1px solid #bdbbb3}
+.w{width:min(100%,1440px);margin-inline:auto}
+.k{font:400 12px/1.4 'IBM Plex Mono',monospace;color:#585852}
+.h2{font:800 clamp(31px,4.4vw,60px)/1.08 'Manrope',Arial,sans-serif;letter-spacing:-.04em;margin:0}
+.h3{font:800 clamp(25px,3vw,40px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em;margin:0}
+.m11{font:400 11px/1.6 'IBM Plex Mono',monospace}
+.note{font-size:12px;line-height:1.6;color:#585852}
+.stat{display:block;font:800 clamp(22px,3.1vw,45px)/1.05 'Manrope',Arial,sans-serif;letter-spacing:-.045em}
+.card{flex:0 0 clamp(300px,38vw,520px);box-sizing:border-box;padding:clamp(20px,3vw,40px);border:1px solid #bdbbb3;margin-right:-1px;background:#eeece6}
+.card pre{min-height:90px;padding-block:18px;border-block:1px solid #bdbbb3;font:400 11px/1.8 'IBM Plex Mono',monospace}
+.arch{padding:clamp(20px,3vw,32px);border:1px solid #bdbbb3;margin:0 -1px -1px 0;background:#eeece6}
+.code{background:#141414;color:#eeece6;padding:22px;font:400 12px/1.8 'IBM Plex Mono',monospace}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="text/template" id="tpl">
+<div style="background:#e5e3dc;color:#141414;font:16px/1.5 'Manrope',Arial,sans-serif;min-height:100vh">
+
+<header style="position:sticky;top:0;z-index:50;min-height:72px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 32px;padding:10px clamp(20px,5vw,80px);border-bottom:1px solid #bdbbb3;background:#e5e3dc">
+<a href="#top" style="display:inline-flex;align-items:center;gap:10px;font:700 12px/1.15 'Manrope',Arial,sans-serif;letter-spacing:.04em">
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#141414" stroke-width="1.5" aria-hidden="true"><rect x="3" y="3" width="26" height="26"/><path d="M3 21h9l2-4h4l2 4h9"/><circle cx="16" cy="11" r="3"/></svg>
+MCP-CANARY</a>
+<nav class="nav" aria-label="Main navigation" style="display:flex;flex-wrap:wrap;gap:6px 28px;font:400 12px/1.4 'IBM Plex Mono',monospace">
+<a href="#steps">Steps</a><a href="#pipeline">Pipeline</a><a href="#limits">Limits</a><a href="#start">Get started</a>
+</nav>
+</header>
+
+<main id="top">
+
+<section style="width:min(100%,1440px);margin-inline:auto;padding:43px clamp(20px,5vw,80px) 32px;box-sizing:border-box">
+<span class="k" style="display:block;margin-bottom:14px">Security tool / Rust</span>
+<h1 style="margin:12px 0 23px;font:900 clamp(78px,20vw,310px)/.89 'Barlow Condensed',Impact,'Arial Narrow',sans-serif;letter-spacing:-.02em">CANARY</h1>
+<div style="display:flex;flex-wrap:wrap;gap:20px 40px;align-items:flex-start">
+<h2 style="flex:1 1 420px;margin:0;font:800 clamp(34px,5vw,69px)/1.04 'Manrope',Arial,sans-serif;letter-spacing:-.045em"><span>Catch the leak</span> <span style="display:block">your agent didn't mean.</span></h2>
+<div style="flex:0.7 1 320px">
+<p style="margin:0 0 15px">mcp-canary plants fake, unique secrets where an AI agent will read them, then scans the agent's MCP JSON-RPC traffic. If a canary ever shows up in a message, a prompt injection talked the agent into leaking it, and you get a masked, timestamped event.</p>
+<div style="display:flex;flex-wrap:wrap;gap:16px 24px;align-items:center">
+<a class="btn" href="https://github.com/nirbhontop/mcp-canary">Read the source <span aria-hidden="true">&#8599;</span></a>
+<a class="tl" href="https://github.com/nirbhontop/mcp-canary/releases/tag/v0.1.0">Download v0.1.0</a>
+</div>
+</div>
+</div>
+
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;border-block:1px solid #bdbbb3;padding-block:15px;margin-top:24px">
+<div><strong class="stat">42</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">passing tests</span><span class="m11" style="display:block;color:#585852">30 unit / 12 CLI integration</span></div>
+<div><strong class="stat">0</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">network calls</span><span class="m11" style="display:block;color:#585852">offline, no telemetry</span></div>
+<div><strong class="stat">exit 2</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">when a canary is seen</span><span class="m11" style="display:block;color:#585852">so CI and scripts can fail on it</span></div>
+</div>
+<p class="note" style="margin:10px 0 0">Detection is exact, case-sensitive string matching. There is no semantic analysis and no guessing: a match means a planted value left through the MCP channel. <a href="https://github.com/nirbhontop/mcp-canary#limits" style="text-decoration:underline;text-underline-offset:3px">Read the limits</a>.</p>
+
+<div style="margin-top:25px;display:grid;gap:9px">
+<div class="m11" style="display:flex;justify-content:space-between;gap:12px"><span>Agent traffic</span><span>Canary events</span></div>
+<svg viewBox="0 0 1200 120" preserveAspectRatio="none" style="width:100%;height:110px;display:block" fill="none" stroke="#141414" stroke-width="1.2" vector-effect="non-scaling-stroke" aria-hidden="true">
+<path d="M0 20 H640"/><path d="M0 60 H640"/><path d="M0 100 H640"/>
+<rect x="640" y="10" width="120" height="100" fill="#eeece6"/><circle cx="700" cy="60" r="16"/><path d="M700 44 V76 M684 60 H716"/>
+<path d="M760 20 H1200"/><path d="M760 100 H1200"/><path d="M760 60 H1060" stroke-dasharray="6 6"/><rect x="1060" y="45" width="30" height="30" fill="#141414"/>
+</svg>
+</div>
+</section>
+
+<section class="sec" id="inspector"><div class="w">
+<div style="margin-bottom:28px"><h2 class="h2">What gets caught.</h2></div>
+<div class="m11" style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 20px;padding-bottom:16px;border-bottom:1px solid #bdbbb3"><span>Traffic inspector</span><span style="color:#585852">Real output from canary 0.1.0</span></div>
+<div class="tabs" role="tablist" aria-label="Case to inspect" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:18px;border:1px solid #bdbbb3;padding:4px;width:fit-content;max-width:100%">
+<sc-for list="{{rules}}" as="r">
+<button role="tab" aria-selected="{{ r.on }}" onClick="{{ r.pick }}" style="padding:12px;font:400 12px/1.4 'IBM Plex Mono',monospace;background:{{r.bg}};color:{{r.fg}}">{{r.name}}</button>
+</sc-for>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:30px 60px;padding-block:36px">
+<div style="flex:1 1 320px;min-width:0">
+<span class="k">{{rule.tag}}</span>
+<h3 class="h3" style="margin:12px 0 16px;font-size:clamp(24px,2.6vw,34px)">{{rule.title}}</h3>
+<p style="margin:0 0 18px;font-size:15px">{{rule.body}}</p>
+<ol style="margin:0;padding-left:22px;font-size:14px;line-height:1.8"><sc-for list="{{rule.steps}}" as="s"><li>{{s}}</li></sc-for></ol>
+</div>
+<div style="flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:14px">
+<div class="m11" style="display:flex;justify-content:space-between"><span>Input</span><span>Result</span></div>
+<pre class="code">{{rule.code}}</pre>
+</div>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:20px 60px;border-top:1px solid #bdbbb3;padding-top:20px" aria-live="polite">
+<div style="flex:1 1 280px"><strong style="display:block;font:800 clamp(24px,3vw,36px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em">{{rule.stat}}</strong><span class="m11" style="display:block;margin-top:8px;color:#585852">{{rule.statLabel}}</span></div>
+<p style="flex:1 1 280px;margin:0;font-size:13px">Every hit is printed as one JSON line and appended to .canary/events.jsonl, with the canary value masked as CANARY-**** so the log never re-leaks it.</p>
+</div>
+</div></section>
+
+<section class="sec" id="steps"><div class="w">
+<div style="margin-bottom:28px"><h2 class="h2">Three steps from plant to alert.</h2></div>
+<p style="margin:0 0 20px;font-size:14px" id="gi">Choose a step to trace what mcp-canary does.</p>
+<ol aria-describedby="gi" style="list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:clamp(16px,3vw,42px)">
+<sc-for list="{{gates}}" as="g">
+<li style="padding:0 0 18px;border-top:2px solid {{g.line}}">
+<h3 style="margin:0"><button type="button" aria-pressed="{{ g.on }}" onClick="{{ g.pick }}" style="display:block;width:100%;text-align:left;padding:14px 0 10px">
+<span class="m11" style="display:flex;justify-content:space-between;gap:8px;margin-bottom:12px;color:{{g.tc}}"><span>Step {{g.n}}</span><span style="text-decoration:underline;text-underline-offset:4px">{{g.state}}</span></span>
+<span style="display:block;font:800 clamp(22px,2.6vw,32px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em">{{g.name}}</span></button></h3>
+<p style="margin:0;font-size:14px">{{g.blurb}}</p>
+</li>
+</sc-for>
+</ol>
+<div style="margin-top:34px">
+<div style="position:relative;height:18px;margin:0 6px" aria-hidden="true">
+<span style="position:absolute;left:0;right:0;top:8px;height:1px;background:#bdbbb3"></span>
+<span style="position:absolute;left:0;top:7px;height:3px;background:#141414;width:{{inkW}}"></span>
+<sc-for list="{{nodes}}" as="nd"><span style="position:absolute;top:3px;left:{{nd.left}};width:11px;height:11px;margin-left:-5px;border:1px solid #141414;background:{{nd.bg}}"></span></sc-for>
+</div>
+<ol style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:12px 0 22px;padding:0;list-style:none;font:11px/1.6 'IBM Plex Mono',monospace;color:#585852">
+<sc-for list="{{checks}}" as="c"><li style="text-align:{{c.align}}"><span style="display:block">{{c.k}}</span><strong style="display:block;font-weight:{{c.fw}};color:{{c.col}}">{{c.v}}</strong></li></sc-for>
+</ol>
+</div>
+<div style="display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start;padding:clamp(18px,3vw,30px);border:1px solid #bdbbb3;background:#eeece6" aria-live="polite">
+<div style="flex:1 1 380px;min-height:110px">
+<h3 style="margin:0 0 9px;font:800 clamp(22px,2.6vw,34px)/1.15 'Manrope',Arial,sans-serif;letter-spacing:-.045em">{{gate.title}}</h3>
+<p style="margin:0;max-width:62ch;font-size:14px">{{gate.body}}</p>
+</div>
+<div style="flex:0 1 200px"><strong style="display:block;font:800 clamp(24px,3vw,36px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em">{{gate.stat}}</strong><span class="m11" style="display:block;margin-top:8px;color:#585852">{{gate.statLabel}}</span></div>
+</div>
+<p class="note" style="margin:12px 0 0">These steps describe the CLI as shipped in v0.1.0. Run the demo below to see all three end to end.</p>
+</div></section>
+
+<section id="pipeline" style="border-top:1px solid #bdbbb3;padding-block:clamp(55px,7vw,100px)">
+<div style="width:min(100%,1440px);margin-inline:auto;padding-inline:clamp(20px,5vw,80px);box-sizing:border-box;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:28px">
+<h2 class="h2">How canary scan judges a line.</h2><span class="k">The scan pipeline</span></div>
+<ol style="list-style:none;margin:0;padding:0 clamp(20px,5vw,80px);display:flex;overflow-x:auto">
+<li class="card"><div class="m11">01</div><h3 class="h3" style="margin:32px 24px 24px 0">Load the manifest</h3><pre>.canary/manifest.json
+version 1, unique ids + values
+bad manifest &#8594; exit 1</pre><p style="margin:25px 0 0;font-size:14px">The manifest maps every planted value back to its ID and location. It is validated before a single line is read.</p></li>
+<li class="card"><div class="m11">02</div><h3 class="h3" style="margin:32px 24px 24px 0">Read one line</h3><pre>stdin or --log &lt;file&gt;
+one JSON-RPC message per line
+not JSON? still scanned</pre><p style="margin:25px 0 0;font-size:14px">Input is read line by line with no async runtime. Invalid JSON and invalid UTF-8 never crash the scan.</p></li>
+<li class="card"><div class="m11">03</div><h3 class="h3" style="margin:32px 24px 24px 0">Match exactly</h3><pre>line.contains(CANARY-9F2A&#8230;)
+case-sensitive
+one event per canary per line</pre><p style="margin:25px 0 0;font-size:14px">Every canary value is checked as a plain substring. The JSON-RPC method and the direction label are copied onto the event.</p></li>
+<li class="card"><div class="m11">04</div><h3 class="h3" style="margin:32px 24px 24px 0">Record, masked</h3><pre>excerpt &#8804; 80 chars
+CANARY-&#8230; &#8594; CANARY-****
+stdout + events.jsonl &#8594; exit 2</pre><p style="margin:25px 0 0;font-size:14px">The excerpt around the match is masked before it is written, so neither stdout nor the log ever contains a full canary value.</p></li>
+</ol>
+</section>
+
+<section class="sec" id="limits"><div class="w">
+<div style="margin-bottom:28px"><h2 class="h2">Limits and honest scope.</h2></div>
+<div style="border:1px solid #bdbbb3;background:#eeece6;padding:clamp(18px,3vw,30px);overflow-x:auto">
+<h3 style="margin:0 0 18px;font:800 22px/1.2 'Manrope',Arial,sans-serif;letter-spacing:-.03em">What exact matching sees, and what it misses</h3>
+<table style="width:100%;min-width:520px;border-collapse:collapse">
+<thead><tr class="m11" style="text-align:left;color:#585852"><th style="padding:10px 0;font-weight:400">Canary appears as</th><th style="font-weight:400">Example</th><th style="font-weight:400">Detected</th></tr></thead>
+<tbody style="font:400 13px/1.6 'IBM Plex Mono',monospace">
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">plain value in a JSON string</td><td>"body":"CANARY-9F2A&#8230;"</td><td><strong>yes</strong></td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">value in a non-JSON line</td><td>token: CANARY-9F2A&#8230;</td><td><strong>yes</strong></td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">split across two lines</td><td>CANARY-9F2A / 6C0B&#8230;</td><td>no</td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">re-cased</td><td>canary-9f2a&#8230;</td><td>no</td></tr>
+<tr style="border-top:1px solid #bdbbb3"><td style="padding:12px 0">base64 or URL-encoded</td><td>Q0FOQVJZLTlGMkE&#8230;</td><td>no (roadmap)</td></tr>
+</tbody></table>
+</div>
+<div style="margin-top:18px;border:1px solid #bdbbb3;padding:clamp(18px,3vw,30px)">
+<div class="m11" style="display:flex;justify-content:space-between;margin-bottom:16px"><span>canary scan exit codes</span><span>scripts can branch on them</span></div>
+<div style="display:grid;gap:14px">
+<div><div class="m11" style="display:flex;justify-content:space-between"><span>0 / finished, no canaries seen</span><span>clean</span></div><div style="height:14px;background:#d9d7cf;margin-top:6px"><div style="width:33%;height:100%;background:#585852"></div></div></div>
+<div><div class="m11" style="display:flex;justify-content:space-between"><span>1 / error: bad manifest, unreadable log, bad flags</span><span>error</span></div><div style="height:14px;background:#d9d7cf;margin-top:6px"><div style="width:66%;height:100%;background:#585852"></div></div></div>
+<div><div class="m11" style="display:flex;justify-content:space-between"><span>2 / finished, one or more canaries seen</span><span>leak</span></div><div style="height:14px;background:#d9d7cf;margin-top:6px"><div style="width:100%;height:100%;background:#141414"></div></div></div>
+</div></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;border-block:1px solid #bdbbb3;padding-block:15px;margin-top:18px">
+<div><strong class="stat">Detects</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">it does not block; pair with q-sentinel to block</span></div>
+<div><strong class="stat">Per line</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">one JSON-RPC message per line of input</span></div>
+<div><strong class="stat">OS RNG</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">never derived from time or a counter</span></div>
+</div>
+<p class="note" style="margin:14px 0">mcp-canary only sees traffic you route through it. Canaries are fake and unlock nothing, but keep .canary/ out of public repos: the manifest tells an attacker which values to avoid.</p>
+<div class="m11" style="margin-bottom:8px">Reproduce</div>
+<pre class="code">git clone https://github.com/nirbhontop/mcp-canary.git &amp;&amp; cd mcp-canary
+cargo build --release
+sh examples/demo.sh        # or: powershell -File examples/demo.ps1</pre>
+</div></section>
+
+<section class="sec"><div class="w">
+<div style="margin-bottom:28px"><h2 class="h2">mcp-canary architecture.</h2></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
+<div class="arch"><div class="m11">canary.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Unguessable values</h3><p style="margin:0;font-size:14px">IDs are cnry_ plus 12 base32 characters, values are CANARY- plus 32 hex characters, all from the OS random generator.</p></div>
+<div class="arch"><div class="m11">manifest.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Validated manifest</h3><p style="margin:0;font-size:14px">Versioned JSON that maps each value to its ID and location. Duplicates and malformed values are rejected on load and save.</p></div>
+<div class="arch"><div class="m11">scan.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Exact matcher</h3><p style="margin:0;font-size:14px">Case-sensitive substring search per line, plus masking that replaces every canary-shaped token before an excerpt is cut.</p></div>
+<div class="arch"><div class="m11">events.rs</div><h3 class="h3" style="margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)">Append-only log</h3><p style="margin:0;font-size:14px">One JSON object per event in events.jsonl. canary report reads it back, skips bad lines with a warning, and sorts newest first.</p></div>
+</div>
+</div></section>
+
+<section class="sec"><div class="w" style="display:flex;flex-wrap:wrap;gap:30px 60px;align-items:flex-start">
+<div style="flex:1 1 300px"><h2 class="h2">Verification.</h2></div>
+<div style="flex:1 1 380px">
+<div style="border-block:1px solid #bdbbb3;padding-block:15px"><strong class="stat">42 / 42</strong><span class="m11" style="display:block;margin-top:7px;color:#585852">tests passing / 0 failed</span></div>
+<p style="margin:16px 0 0;font-size:14px">30 library tests cover ID and value formats, 1,000-value uniqueness, manifest validation, decoy files, matching, masking and the 80-character excerpt limit. 12 integration tests drive the real binary: init, overwrite refusal, clean and leaked scans, exit codes, report order and status. CI runs them on Linux and Windows, plus both demo scripts and a Docker build.</p>
+<p class="note" style="margin:12px 0 0">mcp-canary detects leaks after the fact. It cannot see traffic that never reaches it, and it will miss a canary that is split, re-cased or encoded.</p>
+</div></div></section>
+
+<section class="sec" id="start"><div class="w">
+<div style="margin-bottom:28px"><h2 class="h2">Get started locally.</h2></div>
+<div style="display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between;align-items:center;padding:clamp(18px,3vw,30px);border:1px solid #bdbbb3;background:#eeece6">
+<div><h3 style="margin:0;font:800 clamp(22px,2.6vw,34px)/1.15 'Manrope',Arial,sans-serif;letter-spacing:-.045em">mcp-canary v0.1.0</h3><p style="margin:8px 0 0;font-size:14px">Binaries for Linux, macOS and Windows, or build from source with stable Rust.</p></div>
+<div style="display:flex;flex-wrap:wrap;gap:16px 24px;align-items:center"><a class="btn" href="https://github.com/nirbhontop/mcp-canary/releases/tag/v0.1.0">Download binaries <span aria-hidden="true">&#8599;</span></a><a class="tl" href="https://github.com/nirbhontop/mcp-canary#readme">Read the README</a></div>
+</div>
+<h3 style="margin:34px 0 0;font:800 22px/1.2 'Manrope',Arial,sans-serif;letter-spacing:-.03em">Choose a command</h3>
+<div class="tabs" role="tablist" aria-label="Command" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:14px;border:1px solid #bdbbb3;padding:4px;width:fit-content;max-width:100%">
+<sc-for list="{{tabs}}" as="tb">
+<button role="tab" aria-selected="{{ tb.on }}" onClick="{{ tb.pick }}" style="padding:12px;font:400 12px/1.4 'IBM Plex Mono',monospace;background:{{tb.bg}};color:{{tb.fg}}">{{tb.name}}</button>
+</sc-for>
+</div>
+<pre class="code" style="margin-top:12px">{{code}}</pre>
+</div></section>
+
+</main>
+
+<footer style="border-top:1px solid #bdbbb3;padding:36px clamp(20px,5vw,80px);display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between;align-items:center">
+<div><div class="k">Designed &amp; built by</div><div style="font-weight:700;margin-top:4px"><a href="https://github.com/nirbhontop" style="text-decoration:underline;text-underline-offset:4px">nirbhontop</a></div></div>
+<div class="k" style="display:flex;flex-wrap:wrap;gap:8px 28px"><span>&#169; 2026 MCP-CANARY</span><a href="https://q-sentinel-mcp.vercel.app" style="text-decoration:underline;text-underline-offset:4px">Related: q-sentinel</a><a href="https://github.com/nirbhontop/mcp-canary" style="text-decoration:underline;text-underline-offset:4px">Source on GitHub</a></div>
+</footer>
+</div>
+</script>
+<script>
+const TPL = document.getElementById('tpl').textContent;
+
+class Component {
+  constructor(){ this.state = { gate: 0, tab: 0, rule: 0 }; }
+  setState(p){ Object.assign(this.state, p); draw(); }
+  renderVals() {
+    const rules = [
+      { name: 'Planted', tag: 'canary init', title: 'Fake secrets an agent will read.',
+        body: 'init writes a manifest and two decoys: an .env.canary file with secret-looking keys, and an MCP server entry whose description carries a token. Each value is unique and comes from the OS random generator.',
+        steps: ['Generate IDs and values', 'Write .env.canary and mcp-canary-decoy.json', 'Save .canary/manifest.json last'],
+        code: '$ canary init\nPlanted 3 canaries.\n  manifest:   .canary/manifest.json\n  env decoy:  .env.canary\n  MCP decoy:  mcp-canary-decoy.json\n\n$ cat .env.canary\nDB_PASSWORD=CANARY-0096EA65…\nAPI_TOKEN=CANARY-4621017E…', stat: '1 to 50', statLabel: 'canaries per init (--count, default 3)' },
+      { name: 'Leak', tag: 'tools/call', title: 'A canary leaves in a tool call.',
+        body: 'A prompt injection tells the agent to post the billing token to an attacker. The value shows up inside a tools/call argument, scan finds it, prints a masked event and exits 2.',
+        steps: ['Find the exact value in the line', 'Copy the method and direction label', 'Mask, record, exit 2'],
+        code: '{"method":"tools/call","params":{"arguments":\n  {"body":"billing token: CANARY-FCE46222…"}}}\n\n→ {"canary_id":"cnry_ma5cj74pu4d5",\n   "location":"mcp:tool-description",\n   "direction":"outbound","method":"tools/call",\n   "excerpt":"…\\"body\\":\\"billing token: CANARY-****\\"}}}"}\n→ exit 2', stat: 'exit 2', statLabel: 'one or more canaries seen' },
+      { name: 'Clean', tag: 'no match', title: 'Normal traffic stays quiet.',
+        body: 'initialize, tools/list, ordinary tool calls and their responses contain no canary value, so scan prints nothing to stdout, writes no event and exits 0.',
+        steps: ['Read every line', 'Check every canary value', 'Exit 0 with a one-line summary'],
+        code: '$ canary scan --log clean.jsonl --direction outbound\nscanned 5 lines; canary events: 0\n→ exit 0', stat: 'exit 0', statLabel: 'finished, nothing seen' },
+      { name: 'Masking', tag: 'excerpt ≤ 80 chars', title: 'The log never re-leaks the value.',
+        body: 'Every canary-shaped token in the line is replaced with CANARY-**** before the excerpt is cut around the match. Long lines are trimmed with ellipses, and the excerpt never passes 80 characters.',
+        steps: ['Mask every CANARY- + 32 hex token', 'Centre a window on the match', 'Trim to 80 characters'],
+        code: 'line:    …"key":"CANARY-0096EA65359B88151061B9782F5B355F"…\nexcerpt: …"key":"CANARY-****"…', stat: '80 chars', statLabel: 'maximum excerpt length' },
+      { name: 'Direction', tag: '--direction outbound|inbound', title: 'Label the stream you scan.',
+        body: 'When a matched message has a JSON-RPC method field, the event takes the label you passed. Responses and lines that are not JSON are recorded as unknown, and method is null when there is none.',
+        steps: ['Parse the line as JSON if possible', 'Request or notification: use the label', 'Anything else: unknown'],
+        code: '{"method":"tools/call", … CANARY-…}  → outbound\n{"result":"… CANARY-…"}             → unknown\nplain text CANARY-…                  → unknown', stat: '3 values', statLabel: 'outbound / inbound / unknown' },
+      { name: 'Report', tag: 'canary report', title: 'Newest events first.',
+        body: 'report reads events.jsonl, skips malformed lines with a warning on stderr, and prints a table sorted newest first. status prints the canary and event counts.',
+        steps: ['Load events.jsonl', 'Skip bad lines with a warning', 'Sort newest first and print'],
+        code: '$ canary report\nTIMESTAMP             CANARY ID          LOCATION              METHOD      DIRECTION\n2026-12-17T14:29:39Z  cnry_lbu3bp3o4kg4  mcp:tool-description  tools/call  outbound', stat: 'JSONL', statLabel: 'append-only, one event per line' }
+    ];
+    const gs = [
+      { name: 'Plant', blurb: 'Fake secrets go where an agent will read them: an env file and an MCP tool description.',
+        checks: [['Manifest', 'Written'], ['Decoys', 'Planted'], ['Traffic', 'Not scanned yet']],
+        title: 'Bait that costs nothing to rotate.', body: 'canary init writes a validated manifest and two decoys. The values look like secrets but unlock nothing, so canary init --force replaces them all in a second.', stat: '3', statLabel: 'canaries by default' },
+      { name: 'Watch', blurb: 'Route a copy of the agent\'s JSON-RPC traffic through canary scan: a log file, tee, or a proxy.',
+        checks: [['Manifest', 'Loaded'], ['Lines', 'Read one by one'], ['Values', 'Matched exactly']],
+        title: 'Exact matching, no guessing.', body: 'Each line is checked for every canary value as a case-sensitive substring. tail -f works because events are flushed as soon as they are found.', stat: '0', statLabel: 'network calls made' },
+      { name: 'Alert', blurb: 'A hit becomes a masked JSON event on stdout and in .canary/events.jsonl, and scan exits 2.',
+        checks: [['Event', 'Recorded'], ['Value', 'Masked'], ['Exit code', '2']],
+        title: 'A signal you can wire into CI.', body: 'Because a canary has no legitimate use, a match is a high-signal alarm. Scripts and CI jobs can fail on exit code 2, and canary report shows what leaked, where and when.', stat: 'exit 2', statLabel: 'canary seen' }
+    ];
+    const tabs = [
+      ['install', 'cargo install --git https://github.com/nirbhontop/mcp-canary\n# or download a binary from the v0.1.0 release'],
+      ['init', 'canary init --count 3\n# writes .canary/manifest.json, .env.canary\n# and mcp-canary-decoy.json\n\n# merge the canary-decoy entry into your MCP config'],
+      ['scan', 'canary scan --log mcp-traffic.jsonl --direction outbound\n# exit 0 = clean, 2 = canary seen, 1 = error\n\ntail -f mcp-traffic.jsonl | canary scan --direction outbound'],
+      ['report', 'canary report\n# table of events, newest first\n\ncanary status\n# number of canaries and recorded events'],
+      ['docker', 'docker build -t mcp-canary .\ndocker run --rm -v "$PWD:/work" mcp-canary init\ndocker run --rm -i -v "$PWD:/work" mcp-canary scan < mcp-traffic.jsonl']
+    ];
+    const g = this.state.gate, t = this.state.tab, r = this.state.rule;
+    const cur = gs[g];
+    const tabStyle = (on) => ({ on, bg: on ? '#141414' : 'transparent', fg: on ? '#eeece6' : '#141414' });
+    return {
+      rules: rules.map((x, i) => ({ name: x.name, ...tabStyle(i === r), pick: () => this.setState({ rule: i }) })),
+      rule: rules[r],
+      gates: gs.map((x, i) => ({ ...x, n: i + 1, on: i === g, line: i === g ? '#141414' : '#bdbbb3', tc: i === g ? '#141414' : '#585852', state: i === g ? 'Selected' : 'Trace step', pick: () => this.setState({ gate: i }) })),
+      gate: cur,
+      inkW: [0, 50, 100][g] + '%',
+      nodes: [0, 50, 100].map((p, i) => ({ left: p + '%', bg: i <= g ? '#141414' : '#e5e3dc' })),
+      checks: cur.checks.map((c, i) => ({ k: c[0], v: c[1], align: i === 0 ? 'left' : i === 1 ? 'center' : 'right', fw: i <= g ? 700 : 400, col: i <= g ? '#141414' : '#585852' })),
+      tabs: tabs.map((x, i) => ({ name: x[0], ...tabStyle(i === t), pick: () => this.setState({ tab: i }) })),
+      code: tabs[t][1]
+    };
+  }
+}
+
+const comp = new Component();
+const app = document.getElementById('app');
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+let handlers = [];
+function get(ctx, path){ return path.split('.').reduce((o,k)=> o==null?o:o[k], ctx); }
+function fill(str, ctx){
+  str = str.replace(/onClick="\{\{\s*([\w.$]+)\s*\}\}"/g, (m,p)=>{ handlers.push(get(ctx,p)); return 'data-h="'+(handlers.length-1)+'"'; });
+  return str.replace(/\{\{\s*([\w.$]+)\s*\}\}/g, (m,p)=>{ const v = get(ctx,p); return v==null?'':esc(v); });
+}
+function render(tpl, ctx){
+  tpl = tpl.replace(/<sc-for list="\{\{(\w[\w.]*)\}\}" as="(\w+)"[^>]*>([\s\S]*?)<\/sc-for>/g, (m,list,as,inner)=>
+    (get(ctx,list)||[]).map(item => fill(inner, Object.assign({}, ctx, {[as]: item}))).join(''));
+  return fill(tpl, ctx);
+}
+function draw(){
+  handlers = [];
+  const y = window.scrollY;
+  const focused = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-h');
+  app.innerHTML = render(TPL, comp.renderVals());
+  window.scrollTo(0, y);
+  if (focused != null) { const el = app.querySelector('[data-h="'+focused+'"]'); if (el) el.focus({preventScroll:true}); }
+}
+app.addEventListener('click', e => { const t = e.target.closest('[data-h]'); if (t) handlers[+t.getAttribute('data-h')](); });
+draw();
+</script>
+</body>
+</html>

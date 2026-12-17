@@ -5,6 +5,9 @@ Canary tokens for AI agents. Find out when a prompt injection tries to leak your
 [![CI](https://github.com/nirbhontop/mcp-canary/actions/workflows/ci.yml/badge.svg)](https://github.com/nirbhontop/mcp-canary/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable%20%7C%20edition%202021-orange.svg?logo=rust)](https://www.rust-lang.org)
+[![Website](https://img.shields.io/badge/site-mcp--canary.vercel.app-141414.svg)](https://mcp-canary.vercel.app)
+
+**Website: [mcp-canary.vercel.app](https://mcp-canary.vercel.app)**
 
 MCP (Model Context Protocol) is a standard way for AI assistants to call
 external tools. mcp-canary plants fake, unique "canary" secrets where an agent

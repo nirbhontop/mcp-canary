@@ -5,3 +5,7 @@
 # Files written when you try the tool inside the repo
 /mcp-canary-decoy.json
 examples/sample-traffic/events.jsonl
+
+# Vercel
+.vercel
+.env*
