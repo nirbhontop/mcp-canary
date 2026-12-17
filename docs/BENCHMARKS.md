@@ -89,3 +89,21 @@ An earlier run of this release measured 97.9 ms for the observe row: the lifecyc
 polled every 50 ms and lost up to one interval after the server exited. The interval is now
 5 ms; the remaining overhead (about 30 ms) is mostly the second process start-up, the startup
 log verification, and one `fsync`.
+
+## Second environment: GitHub Actions Linux runner (CI run 50110486520)
+
+Shared `ubuntu-latest` runner, 4 logical cores, rustc 1.100.1, commit 34ff4c6, release. The
+CI job prints the full report into the job summary on every push.
+
+| measurement | result |
+|---|---|
+| exact only | 263.0 MiB/s (258.8-264.1); p50 2.7 µs, p95 4.8 µs, p99 5.5 µs |
+| full layered | 10.4 MiB/s (10.2-10.5); p50 25.8 µs, p95 362 µs, p99 449 µs |
+| full layered + case-insensitive | 10.5 MiB/s (10.5-10.5) |
+| corpus metrics | identical to the table above (deterministic) |
+| append one event / verify 1,000 records | 748 µs (535-1226) / 9.9 ms (9.8-14.6) |
+| 304-message session: direct / monitor observe / monitor block | 1.8 ms / 8.6 ms (7.7-162.8) / 10.5 ms |
+| peak resident set of the benchmark process | 36.4 MiB (VmHWM) |
+
+The Windows numbers above are several times slower mainly because of process creation and
+`fsync` cost on that laptop, not detector differences.
