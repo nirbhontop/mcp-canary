@@ -6,7 +6,6 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use serde_json::Value;
 
 use super::verify::{check_file, IntegrityError, Tail};
@@ -232,7 +231,7 @@ impl EventLog {
         let moved = self.path.with_file_name(format!(
             "{}.{label}-{}-{}.{}",
             file_stem(&self.path),
-            Utc::now().format("%Y%m%dT%H%M%S"),
+            crate::time::now_compact(),
             &new_event_id()[4..],
             file_ext(&self.path)
         ));
@@ -290,7 +289,7 @@ impl EventLog {
             self.path
                 .file_name()
                 .map_or_else(|| "events.jsonl".into(), |n| n.to_string_lossy()),
-            Utc::now().format("%Y%m%dT%H%M%S"),
+            crate::time::now_compact(),
             &new_event_id()[4..]
         ));
         atomic_write(&side, torn, true)?;

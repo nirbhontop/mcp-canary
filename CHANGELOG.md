@@ -45,6 +45,8 @@ Detection architecture, evidence integrity and optional enforcement. An internal
 - Traffic-derived fields (keys, tool names, methods, IDs) are masked and bounded in the log,
   and escaped when printed to a terminal.
 - New dependency: `ed25519-dalek` 3 (default features off; `fast`, `zeroize`).
+- Removed dependency: `chrono` (flagged unmaintained, RUSTSEC-2026-0543, no fixed release);
+  replaced by `src/time.rs` (timestamp formatting and RFC 3339 parsing, unit-tested).
 
 ### Fixed
 

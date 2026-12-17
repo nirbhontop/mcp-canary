@@ -44,7 +44,6 @@ mod verify;
 use std::fmt;
 
 use anyhow::{bail, Context, Result};
-use chrono::{SecondsFormat, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -296,7 +295,7 @@ impl Event {
 
 /// Returns the current UTC time as an RFC 3339 string with millisecond precision.
 pub fn now_utc() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+    crate::time::now_rfc3339_millis()
 }
 
 /// Returns a new random event ID.

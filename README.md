@@ -176,6 +176,7 @@ src/
   events/         record types, canonical JSON, log writer (lock, rotate, recover, quarantine), verifier
   checkpoint.rs   checkpoints, Ed25519 keys and signatures
   text.rs         masking, bounding and terminal-safe display of traffic-derived text
+  time.rs         UTC timestamps and RFC 3339 parsing (no date-time dependency)
   report.rs, cli.rs, main.rs
 ```
 

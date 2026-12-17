@@ -35,6 +35,9 @@ auditor. Each finding lists its effect, the fix, and the test that now covers it
   corrected to a valid split instead of lowering the threshold.
 - On Windows, locking a file opened for append only fails (`ERROR_ACCESS_DENIED`); the
   checkpoint file is opened read+append.
+- `cargo audit` (added to CI in this release) reported `chrono` as unmaintained
+  (RUSTSEC-2026-0543, no fixed release). It was used only to format and parse timestamps; it
+  was replaced by `src/time.rs` instead of ignoring the advisory.
 - The lifecycle supervisor polled every 50 ms, adding up to 50 ms to every session; found by
   the end-to-end benchmark (97.9 ms vs 48.5 ms); now 5 ms.
 

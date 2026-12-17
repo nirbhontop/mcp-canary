@@ -5,7 +5,7 @@
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features     # on Windows: 112 unit + 43 integration/corpus + 2 doc tests (Linux adds Unix-only tests)
+cargo test --all-features     # on Windows: 117 unit + 43 integration/corpus + 2 doc tests (Linux adds Unix-only tests)
 cargo test --release          # same suite, optimised build
 cargo test --doc
 cargo build --release && cargo run --release --example bench

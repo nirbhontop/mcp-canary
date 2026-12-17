@@ -28,6 +28,7 @@ pub mod report;
 pub mod scan;
 pub mod server;
 pub mod text;
+pub mod time;
 
 pub use canary::{generate_id, generate_value, CanaryKind};
 pub use decoy::{generate_custom, init_project, InitReport};

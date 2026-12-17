@@ -6,7 +6,6 @@ use std::path::Path;
 
 use crate::text::display_safe;
 use anyhow::{Context, Result};
-use chrono::{DateTime, FixedOffset};
 use serde_json::json;
 
 use crate::events::{
@@ -91,8 +90,8 @@ fn load_file(path: &Path) -> Result<Option<Vec<Event>>> {
 
 /// Sorts events newest first; equal timestamps keep the later-recorded event first.
 pub fn sort_newest_first(events: &mut [Event]) {
-    fn parsed(event: &Event) -> Option<DateTime<FixedOffset>> {
-        DateTime::parse_from_rfc3339(&event.ts_utc).ok()
+    fn parsed(event: &Event) -> Option<i128> {
+        crate::time::parse_rfc3339_nanos(&event.ts_utc)
     }
     events.reverse();
     events.sort_by_key(|event| std::cmp::Reverse(parsed(event)));
